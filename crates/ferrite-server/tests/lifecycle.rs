@@ -16,6 +16,7 @@ fn creates_world_directory_and_stops_on_command() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite-server"))
         .arg("--world-dir")
         .arg(&world_dir)
+        .args(["--port", "0"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
