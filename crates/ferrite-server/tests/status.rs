@@ -275,6 +275,72 @@ fn legacy_ping_gets_the_vanilla_reply() {
     assert_eq!(&reply[..7], &[0xff, 0x00, 0x25, 0x00, 0xa7, 0x00, 0x31]);
 }
 
+/// Sends `parts` with pauses between them and reads the reply to the end.
+fn legacy_reply(server: &Server, parts: &[&[u8]]) -> Vec<u8> {
+    let mut stream = server.connect();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        stream.write_all(part).unwrap();
+    }
+    let mut reply = Vec::new();
+    stream
+        .read_to_end(&mut reply)
+        .expect("orderly close, not RST");
+    reply
+}
+
+#[test]
+fn legacy_ping_does_not_depend_on_tcp_splits() {
+    use ferrite_protocol::legacy::encode_legacy_status;
+    let server = Server::start(&[]);
+    let extended = encode_legacy_status("A Minecraft Server", 0, 20, true);
+    let bare = encode_legacy_status("A Minecraft Server", 0, 20, false);
+
+    // FE and 01 in separate segments: still the 1.4+ reply (vanilla answers
+    // the bare form here and then resets the connection).
+    assert_eq!(legacy_reply(&server, &[&[0xfe], &[0x01]]), extended);
+    // FE alone: the bare reply after the client goes quiet.
+    assert_eq!(legacy_reply(&server, &[&[0xfe]]), bare);
+
+    // A 1.6 request split mid-way; the reply comes after FA and the rest of
+    // the request is drained, so the client gets FIN, not RST.
+    let mut request = vec![0xfe, 0x01, 0xfa, 0x00, 0x0b];
+    request.extend("MC|PingHost".encode_utf16().flat_map(u16::to_be_bytes));
+    request.extend_from_slice(&[0x00, 0x19, 78, 0x00, 0x09]);
+    request.extend("127.0.0.1".encode_utf16().flat_map(u16::to_be_bytes));
+    request.extend_from_slice(&25565i32.to_be_bytes());
+    let (head, tail) = request.split_at(4);
+    assert_eq!(legacy_reply(&server, &[head, tail]), extended);
+}
+
+#[test]
+fn handshake_whose_length_starts_with_fe_is_a_frame() {
+    let server = Server::start(&[]);
+    // A 254-byte Handshake: its VarInt length is FE 01, like a legacy ping.
+    let bytes = Handshake {
+        protocol_version: 5,
+        server_address: "x".repeat(247),
+        server_port: 25565,
+        next_state: NextState::Status,
+    }
+    .encode();
+    assert_eq!(&bytes[..3], &[0xfe, 0x01, 0x00]);
+    for parts in [
+        vec![bytes.clone()],
+        vec![bytes[..1].to_vec(), bytes[1..].to_vec()],
+    ] {
+        let mut stream = server.connect();
+        for part in parts {
+            stream.write_all(&part).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        stream.write_all(&STATUS_REQUEST).unwrap();
+        assert_status(&read_frames(&mut stream, 1).frames[0], VANILLA_STATUS);
+    }
+}
+
 #[test]
 fn malformed_input_closes_only_that_connection() {
     let server = Server::start(&[]);

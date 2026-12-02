@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use ferrite_protocol::legacy::{LEGACY_PING_BYTE, encode_legacy_status};
+use ferrite_protocol::legacy::{self, Opening, encode_legacy_status};
 use ferrite_protocol::packets::{
     self, HANDSHAKE_ID, Handshake, LOGIN_START_ID, NextState, PING_ID, STATUS_REQUEST_ID,
     ServerStatus,
@@ -18,6 +18,14 @@ use ferrite_protocol::{DecodeError, Frame, FrameDecoder};
 /// Vanilla drops a silent connection after 30 s.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an undecided legacy-ping prefix (`FE` or `FE 01`) waits for more
+/// bytes before it is answered as a legacy ping. Only pre-1.6 clients that
+/// really send just these bytes see this delay.
+const LEGACY_WAIT: Duration = Duration::from_millis(500);
+/// After the last reply, how long to wait for the client to close and how
+/// many trailing bytes to discard meanwhile.
+const CLOSE_DRAIN_WAIT: Duration = Duration::from_secs(2);
+const CLOSE_DRAIN_LIMIT: usize = 64 * 1024;
 /// Largest valid pre-play C→S frame is a Handshake with a 255-character
 /// address: well under 2 KiB.
 const MAX_PRE_PLAY_FRAME: usize = 2048;
@@ -58,21 +66,21 @@ pub fn spawn_listener(listener: TcpListener, info: ServerInfo) -> io::Result<()>
                         continue;
                     }
                 };
-                if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-                    active.fetch_sub(1, Ordering::AcqRel);
+                let Some(slot) = ConnectionSlot::acquire(&active) else {
                     continue; // dropping the stream closes it
-                }
+                };
                 let info = Arc::clone(&info);
-                let active = Arc::clone(&active);
+                // The slot moves into the closure. If the thread cannot be
+                // started, the closure and the slot are dropped and released.
                 let spawned = thread::Builder::new()
                     .name("connection".into())
                     .spawn(move || {
+                        let _slot = slot;
                         let peer = stream.peer_addr().ok();
                         if let Err(error) = Connection::new(stream, &info).and_then(Connection::run)
                         {
                             report(peer, &error);
                         }
-                        active.fetch_sub(1, Ordering::AcqRel);
                     });
                 if let Err(error) = spawned {
                     eprintln!("ferrite-server: cannot start connection thread: {error}");
@@ -80,6 +88,26 @@ pub fn spawn_listener(listener: TcpListener, info: ServerInfo) -> io::Result<()>
             }
         })?;
     Ok(())
+}
+
+/// One of [`MAX_CONNECTIONS`] places, released when dropped on any path.
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_CONNECTIONS).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn report(peer: Option<SocketAddr>, error: &io::Error) {
@@ -134,24 +162,57 @@ impl<'a> Connection<'a> {
     }
 
     fn run(mut self) -> io::Result<()> {
+        let opening = self.read_opening()?;
+        if opening.is_empty() {
+            return Ok(());
+        }
+        match legacy::classify(&opening, false) {
+            Opening::Legacy { extended } => return self.legacy_ping(extended),
+            Opening::Framed | Opening::NeedMore => self.decoder.feed(&opening),
+        }
         let mut chunk = [0u8; 4096];
-        let mut first_read = true;
         loop {
-            let read = self.stream.read(&mut chunk)?;
-            if read == 0 {
-                return Ok(());
-            }
-            if first_read && chunk[0] == LEGACY_PING_BYTE {
-                return self.legacy_ping(read > 1);
-            }
-            first_read = false;
-            self.decoder.feed(&chunk[..read]);
             while let Some(frame) = self.decoder.next_frame().map_err(invalid)? {
                 if let Next::Close = self.handle(frame)? {
                     return self.close();
                 }
             }
+            let read = self.stream.read(&mut chunk)?;
+            if read == 0 {
+                return Ok(());
+            }
+            self.decoder.feed(&chunk[..read]);
         }
+    }
+
+    /// Reads until the first bytes tell a legacy ping from a framed packet,
+    /// however TCP split them. While the prefix is undecided, waits at most
+    /// [`LEGACY_WAIT`] for each further read. Returns the bytes read so far;
+    /// empty when the client closed without sending anything.
+    fn read_opening(&mut self) -> io::Result<Vec<u8>> {
+        let mut opening = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while legacy::classify(&opening, true) == Opening::NeedMore {
+            if !opening.is_empty() {
+                self.stream.set_read_timeout(Some(LEGACY_WAIT))?;
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => opening.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if !opening.is_empty()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        Ok(opening)
     }
 
     fn handle(&mut self, frame: Frame) -> io::Result<Next> {
@@ -214,16 +275,56 @@ impl<'a> Connection<'a> {
         self.stream.write_all(bytes)
     }
 
-    fn close(self) -> io::Result<()> {
-        self.stream
-            .shutdown(std::net::Shutdown::Write)
-            .or_else(|error| match error.kind() {
-                io::ErrorKind::NotConnected => Ok(()),
-                _ => Err(error),
-            })
+    /// Sends FIN, then reads and discards what the client still sends until it
+    /// closes. Closing a socket with unread input makes the OS send RST, and
+    /// the client may then lose the reply (vanilla does this to a split `FE|01`).
+    fn close(mut self) -> io::Result<()> {
+        match self.stream.shutdown(std::net::Shutdown::Write) {
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => return Ok(()),
+            result => result?,
+        }
+        self.stream.set_read_timeout(Some(CLOSE_DRAIN_WAIT))?;
+        let mut chunk = [0u8; 4096];
+        let mut drained = 0;
+        while drained < CLOSE_DRAIN_LIMIT {
+            match self.stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => drained += read,
+            }
+        }
+        Ok(())
     }
 }
 
 fn invalid(error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_limited_and_released_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let slots: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| ConnectionSlot::acquire(&active).expect("free slot"))
+            .collect();
+        assert!(ConnectionSlot::acquire(&active).is_none());
+        assert_eq!(active.load(Ordering::Acquire), MAX_CONNECTIONS);
+        drop(slots);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn slot_is_released_when_a_closure_holding_it_never_runs() {
+        // What happens when thread::Builder::spawn fails: the closure that
+        // owns the slot is dropped without being called.
+        let active = Arc::new(AtomicUsize::new(0));
+        let slot = ConnectionSlot::acquire(&active).unwrap();
+        let task = move || drop(slot);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        drop(task);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
 }
