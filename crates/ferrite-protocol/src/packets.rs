@@ -16,6 +16,11 @@ pub const PONG_ID: i32 = 0x01;
 /// C→S Login Start and S→C Disconnect in the Login state.
 pub const LOGIN_START_ID: i32 = 0x00;
 pub const LOGIN_DISCONNECT_ID: i32 = 0x00;
+/// S→C Login Success; the next packet is in the Play state.
+pub const LOGIN_SUCCESS_ID: i32 = 0x02;
+
+/// Reason vanilla 1.7.10 sends when `max-players` are online.
+pub const SERVER_FULL: &str = "The server is full!";
 
 /// Vanilla 1.7.10 limits the handshake address to 255 characters.
 pub const MAX_SERVER_ADDRESS_CHARS: usize = 255;
@@ -160,10 +165,28 @@ pub fn encode_login_disconnect(reason: &str) -> Vec<u8> {
     )
 }
 
+/// S→C `0x02` Login Success. `uuid` is the hyphenated text form, as vanilla
+/// 1.7.10 sends it (36 characters).
+pub fn encode_login_success(uuid: &str, username: &str) -> Vec<u8> {
+    let payload = PayloadWriter::new()
+        .string(uuid)
+        .string(username)
+        .into_bytes();
+    encode_frame(LOGIN_SUCCESS_ID, &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FrameDecoder;
+
+    #[test]
+    fn login_success_matches_vanilla_length() {
+        // Body length 47 for S07Probe on the vanilla stand.
+        let frame = encode_login_success("8ff71c5e-9c16-3b85-9d87-4fc0105abacd", "S07Probe");
+        assert_eq!(frame[0] as usize, 47);
+        assert_eq!(frame[1], 0x02);
+    }
 
     fn single_frame(bytes: &[u8]) -> crate::Frame {
         let mut decoder = FrameDecoder::new(1 << 16);

@@ -1,4 +1,6 @@
+pub mod loading;
 mod region;
+pub mod tick;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -9,7 +11,7 @@ use fastnbt::Value;
 
 type Compound = HashMap<String, Value>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Dimension {
     Overworld,
     Nether,
