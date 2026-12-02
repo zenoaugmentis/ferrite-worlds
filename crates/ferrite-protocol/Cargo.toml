@@ -1,0 +1,7 @@
+[package]
+name = "ferrite-protocol"
+version = "0.1.0"
+edition = "2024"
+description = "Minecraft Java 1.7.10 (protocol 5) wire codec, independent of any I/O"
+
+[dependencies]
