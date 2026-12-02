@@ -35,10 +35,6 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(world_dir: PathBuf) -> io::Result<()> {
-    fs::create_dir_all(&world_dir)?;
-    let world = WorldReader::open(world_dir)?;
-    println!("Server ready. World directory: {}", world.path().display());
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
     let mut world_dir = None;
     let mut ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -84,14 +80,12 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
 
 fn run(options: Options) -> io::Result<()> {
     fs::create_dir_all(&options.world_dir)?;
+    let world = WorldReader::open(options.world_dir)?;
     let listener = TcpListener::bind(options.address)?;
     let address = listener.local_addr()?;
     net::spawn_listener(listener, options.info)?;
     println!("Listening on {address}");
-    println!(
-        "Server ready. World directory: {}",
-        options.world_dir.display()
-    );
+    println!("Server ready. World directory: {}", world.path().display());
 
     for line in io::stdin().lock().lines() {
         if line?.trim() == "stop" {
