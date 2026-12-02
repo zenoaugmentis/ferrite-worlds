@@ -46,6 +46,8 @@ dependencies = [
  "serde",
  "serde_bytes",
 ]
+name = "ferrite-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "ferrite-server"
@@ -162,3 +164,5 @@ name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+ "ferrite-protocol",
+]

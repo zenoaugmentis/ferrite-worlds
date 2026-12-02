@@ -1,3 +1,3 @@
 [workspace]
-members = ["crates/ferrite-server"]
+members = ["crates/ferrite-protocol", "crates/ferrite-server"]
 resolver = "3"
