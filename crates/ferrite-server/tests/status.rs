@@ -1,141 +1,26 @@
 //! D04: Handshaking, Status/Pong and the Login version check over real TCP,
 //! against the vectors and outcomes recorded in S04/S07.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::process::{self, Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+mod common;
 
+use std::io::{Read, Write};
+use std::thread;
+use std::time::Duration;
+
+use common::{Server, handshake, read_frames, string_payload};
 use ferrite_protocol::packets::{
     self, Handshake, NextState, OUTDATED_CLIENT, OUTDATED_SERVER, PING_ID, STATUS_RESPONSE_ID,
 };
-use ferrite_protocol::{Frame, FrameDecoder, PayloadReader, PayloadWriter, encode_frame};
+use ferrite_protocol::{Frame, PayloadWriter, encode_frame};
 
 const S04_TOKEN: i64 = 0x0102_0304_0506_0708;
 const VANILLA_STATUS: &str = r#"{"description":"A Minecraft Server","players":{"max":20,"online":0},"version":{"name":"1.7.10","protocol":5}}"#;
-
-struct Server {
-    child: Child,
-    address: SocketAddr,
-    world_dir: std::path::PathBuf,
-}
-
-impl Server {
-    fn start(extra: &[&str]) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let world_dir =
-            std::env::temp_dir().join(format!("ferrite status test {} {nanos}", process::id()));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite-server"))
-            .arg("--world-dir")
-            .arg(&world_dir)
-            .args(["--port", "0"])
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start ferrite-server");
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let address = lines
-            .by_ref()
-            .map(|line| line.expect("server stdout"))
-            .find_map(|line| line.strip_prefix("Listening on ").map(str::to_owned))
-            .expect("server printed its address")
-            .parse()
-            .expect("valid socket address");
-        // Keep draining stdout so the server never blocks on a full pipe.
-        thread::spawn(move || lines.for_each(drop));
-        Self {
-            child,
-            address,
-            world_dir,
-        }
-    }
-
-    fn connect(&self) -> TcpStream {
-        let stream = TcpStream::connect(self.address).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream.set_nodelay(true).unwrap();
-        stream
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(stdin) = self.child.stdin.as_mut() {
-            let _ = stdin.write_all(b"stop\n");
-        }
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.world_dir);
-    }
-}
-
-fn handshake(protocol_version: i32, next_state: NextState) -> Vec<u8> {
-    Handshake {
-        protocol_version,
-        server_address: "127.0.0.1".into(),
-        server_port: 25565,
-        next_state,
-    }
-    .encode()
-}
 
 fn ping(token: i64) -> Vec<u8> {
     encode_frame(PING_ID, &PayloadWriter::new().long(token).into_bytes())
 }
 
 const STATUS_REQUEST: [u8; 2] = [0x01, 0x00];
-
-struct Reply {
-    frames: Vec<Frame>,
-    closed: bool,
-}
-
-/// Reads frames until the server closes the connection or `want` frames arrived.
-fn read_frames(stream: &mut TcpStream, want: usize) -> Reply {
-    let mut decoder = FrameDecoder::new(1 << 20);
-    let mut frames = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        while let Some(frame) = decoder.next_frame().expect("server sent a valid frame") {
-            frames.push(frame);
-        }
-        if frames.len() >= want {
-            // Check for an orderly close right after the expected frames. The
-            // server closes at once when it does, so a short wait is enough.
-            stream
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .unwrap();
-            let closed = matches!(stream.read(&mut chunk), Ok(0));
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            return Reply { frames, closed };
-        }
-        match stream.read(&mut chunk).expect("read from server") {
-            0 => {
-                return Reply {
-                    frames,
-                    closed: true,
-                };
-            }
-            n => decoder.feed(&chunk[..n]),
-        }
-    }
-}
-
-fn string_payload(frame: &Frame) -> String {
-    let mut reader = PayloadReader::new(&frame.payload);
-    let text = reader.string(32767).unwrap().to_owned();
-    reader.finish().unwrap();
-    text
-}
 
 fn assert_status(frame: &Frame, json: &str) {
     assert_eq!(frame.id, STATUS_RESPONSE_ID);
@@ -242,23 +127,6 @@ fn login_with_other_protocol_is_refused_like_vanilla() {
     let mut stream = server.connect();
     stream.write_all(&handshake(6, NextState::Login)).unwrap();
     assert_eq!(read_frames(&mut stream, 1).frames[0].payload.len() + 1, 45);
-}
-
-#[test]
-fn login_with_protocol_5_is_declined_until_d05() {
-    let server = Server::start(&[]);
-    let mut stream = server.connect();
-    stream.write_all(&handshake(5, NextState::Login)).unwrap();
-    stream
-        .write_all(&encode_frame(
-            0x00,
-            &PayloadWriter::new().string("S04Probe").into_bytes(),
-        ))
-        .unwrap();
-    let reply = read_frames(&mut stream, 1);
-    assert_eq!(reply.frames[0].id, packets::LOGIN_DISCONNECT_ID);
-    assert!(string_payload(&reply.frames[0]).contains("does not accept players yet"));
-    assert!(reply.closed);
 }
 
 #[test]
