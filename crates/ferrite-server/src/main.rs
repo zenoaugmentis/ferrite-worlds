@@ -1,3 +1,4 @@
+use ferrite_server::world::WorldReader;
 mod net;
 
 use std::env;
@@ -34,6 +35,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run(world_dir: PathBuf) -> io::Result<()> {
+    fs::create_dir_all(&world_dir)?;
+    let world = WorldReader::open(world_dir)?;
+    println!("Server ready. World directory: {}", world.path().display());
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
     let mut world_dir = None;
     let mut ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
