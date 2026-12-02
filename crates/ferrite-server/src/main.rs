@@ -1,3 +1,5 @@
+use ferrite_server::world::WorldReader;
+
 use std::env;
 use std::fs;
 use std::io::{self, BufRead};
@@ -26,7 +28,8 @@ fn main() -> ExitCode {
 
 fn run(world_dir: PathBuf) -> io::Result<()> {
     fs::create_dir_all(&world_dir)?;
-    println!("Server ready. World directory: {}", world_dir.display());
+    let world = WorldReader::open(world_dir)?;
+    println!("Server ready. World directory: {}", world.path().display());
 
     for line in io::stdin().lock().lines() {
         if line?.trim() == "stop" {
