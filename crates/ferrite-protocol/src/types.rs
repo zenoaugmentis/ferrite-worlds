@@ -90,6 +90,11 @@ impl<'a> PayloadReader<'a> {
         Ok(i64::from_be_bytes(bytes.try_into().expect("8 bytes")))
     }
 
+    pub fn int(&mut self) -> Result<i32, DecodeError> {
+        let bytes = self.take(4)?;
+        Ok(i32::from_be_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
     /// Reads a VarInt-prefixed UTF-8 string of at most `max_chars` characters.
     /// The byte length is limited to `max_chars * 4` before any bytes are read.
     pub fn string(&mut self, max_chars: usize) -> Result<&'a str, DecodeError> {
@@ -136,6 +141,36 @@ impl PayloadWriter {
     }
 
     pub fn long(mut self, value: i64) -> Self {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
+    pub fn int(mut self, value: i32) -> Self {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
+    pub fn unsigned_byte(mut self, value: u8) -> Self {
+        self.bytes.push(value);
+        self
+    }
+
+    pub fn byte(mut self, value: i8) -> Self {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
+    pub fn boolean(mut self, value: bool) -> Self {
+        self.bytes.push(u8::from(value));
+        self
+    }
+
+    pub fn float(mut self, value: f32) -> Self {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
+    pub fn double(mut self, value: f64) -> Self {
         self.bytes.extend_from_slice(&value.to_be_bytes());
         self
     }

@@ -1,5 +1,5 @@
 //! Minecraft Java Edition 1.7.10, protocol 5: wire types, framing and the
-//! pre-play packets (Handshaking, Status, Login Disconnect).
+//! packets of Handshaking, Status, Login and the start of Play.
 //!
 //! The crate does no I/O. Callers feed received bytes into [`FrameDecoder`]
 //! and write the byte vectors produced by [`encode_frame`]. The contract is
@@ -10,6 +10,7 @@ mod frame;
 mod json;
 pub mod legacy;
 pub mod packets;
+pub mod play;
 mod types;
 
 pub use error::DecodeError;

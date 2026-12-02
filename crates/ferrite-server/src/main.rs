@@ -1,26 +1,34 @@
 mod net;
+mod players;
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use fastnbt::Value;
 use ferrite_server::world::loading::{ChunkKey, ChunkLoader};
 use ferrite_server::world::tick::run_ticks;
 use ferrite_server::world::{Dimension, WorldReader};
-use std::env;
-use std::ffi::OsString;
-use std::fs;
-use std::io::{self, BufRead};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::mpsc;
-use std::thread;
+use tokio::sync::watch;
 
 const USAGE: &str = "Usage: ferrite-server --world-dir <path> [--bind <ip>] [--port <port>] \
                      [--motd <text>] [--max-players <n>]";
+
+/// On `stop`, how long players get to receive "Server closed".
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 struct Options {
     world_dir: PathBuf,
     address: SocketAddr,
     info: net::ServerInfo,
+    max_players: u32,
 }
 
 fn main() -> ExitCode {
@@ -46,8 +54,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
     let mut port: u16 = 25565;
     let mut info = net::ServerInfo {
         motd: "A Minecraft Server".into(),
-        max_players: 20,
     };
+    let mut max_players = 20;
 
     while let Some(flag) = args.next() {
         let flag = flag
@@ -69,7 +77,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
             "--port" => port = text.parse().map_err(|_| "--port needs a number 0-65535")?,
             "--motd" => info.motd = text,
             "--max-players" => {
-                info.max_players = text.parse().map_err(|_| "--max-players needs a number")?
+                max_players = text.parse().map_err(|_| "--max-players needs a number")?
             }
             _ => return Err(format!("unexpected argument {flag}")),
         }
@@ -80,6 +88,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
         world_dir,
         address: SocketAddr::new(ip, port),
         info,
+        max_players,
     })
 }
 
@@ -96,23 +105,48 @@ fn run(options: Options) -> io::Result<()> {
         chunks.request(key)?;
     }
 
-    let listener = TcpListener::bind(options.address)?;
+    // Tokio runs the network while the main thread runs world ticks.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("network")
+        .build()?;
+
+    let (stop, shutdown) = watch::channel(false);
+    let shared = Arc::new(net::Shared {
+        info: options.info,
+        players: players::Players::new(options.max_players),
+        shutdown,
+    });
+
+    let listener = runtime.block_on(tokio::net::TcpListener::bind(options.address))?;
     let address = listener.local_addr()?;
-    net::spawn_listener(listener, options.info)?;
+    runtime.spawn(net::serve(listener, Arc::clone(&shared)));
     println!("Listening on {address}");
     println!("Server ready. World directory: {}", world_path.display());
 
     let (shutdown_tx, shutdown_rx) = mpsc::channel();
     thread::Builder::new()
-        .name("ferrite-console".into())
+        .name("console".into())
         .spawn(move || {
             let _ = shutdown_tx.send(read_until_stop());
         })?;
 
-    run_ticks(shutdown_rx, || chunks.publish_ready(CHUNK_PUBLISH_BUDGET))?;
+    let tick_result = run_ticks(shutdown_rx, || chunks.publish_ready(CHUNK_PUBLISH_BUDGET));
 
+    // Vanilla tells every player "Server closed" before it exits.
+    let _ = stop.send(true);
+    shared
+        .players
+        .disconnect_all(ferrite_protocol::play::SERVER_CLOSED);
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+        while shared.players.online() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_millis(100));
     println!("Server stopped.");
-    Ok(())
+    tick_result
 }
 
 fn read_until_stop() -> io::Result<()> {
