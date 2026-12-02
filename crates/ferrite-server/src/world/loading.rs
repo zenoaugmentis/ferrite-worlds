@@ -21,7 +21,7 @@ pub enum RequestStatus {
 
 pub enum ChunkState {
     Loading,
-    Ready(Chunk),
+    Ready(Box<Chunk>),
     Missing,
     Failed(io::Error),
 }
@@ -147,7 +147,7 @@ impl ChunkLoader {
             }
 
             entry.state = match completion.result {
-                Ok(Some(chunk)) => ChunkState::Ready(chunk),
+                Ok(Some(chunk)) => ChunkState::Ready(Box::new(chunk)),
                 Ok(None) => ChunkState::Missing,
                 Err(error) => ChunkState::Failed(error),
             };
