@@ -1,16 +1,37 @@
 //! Who is online: offline identities, entity IDs and one session per player.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
+use ferrite_protocol::play::PlayerPosition;
+use ferrite_server::world::Chunk;
 use md5::{Digest, Md5};
 use tokio::sync::mpsc;
 
 /// Messages from the server to one player's connection task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Outgoing {
     /// Send Play Disconnect with this reason and close.
     Disconnect(String),
+    /// The world placed the player: send Player Position And Look.
+    Position(PlayerPosition),
+    /// Send these columns in one Map Chunk Bulk.
+    Chunks(Vec<ChunkColumn>),
+}
+
+/// A loaded chunk on its way to a player.
+#[derive(Clone)]
+pub struct ChunkColumn {
+    pub x: i32,
+    pub z: i32,
+    pub chunk: Arc<Chunk>,
+}
+
+impl fmt::Debug for ChunkColumn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChunkColumn({}, {})", self.x, self.z)
+    }
 }
 
 /// Offline-mode UUID: version 3 (MD5) of `OfflinePlayer:<name>`, in the
@@ -30,7 +51,7 @@ pub fn offline_uuid(name: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
 
 /// A player admitted by [`Players::join`].
@@ -40,6 +61,8 @@ pub struct Joined {
     pub uuid: String,
     pub entity_id: i32,
     pub outbox: mpsc::Receiver<Outgoing>,
+    /// The sending end of `outbox`, for the world thread.
+    pub sender: mpsc::Sender<Outgoing>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,7 +120,7 @@ impl Players {
         inner.next_entity_id = inner.next_entity_id.wrapping_add(1);
         let entry = Entry {
             session,
-            outbox: sender,
+            outbox: sender.clone(),
         };
         if let Some(previous) = inner.by_uuid.insert(uuid.clone(), entry) {
             // A full outbox means that session is already closing.
@@ -109,6 +132,7 @@ impl Players {
             uuid,
             entity_id,
             outbox,
+            sender,
         })
     }
 
@@ -161,12 +185,10 @@ mod tests {
         let second = players.join("Alex").unwrap();
         assert_eq!(players.online(), 1);
         assert_ne!(first.entity_id, second.entity_id);
-        assert_eq!(
+        assert!(matches!(
             first.outbox.try_recv(),
-            Ok(Outgoing::Disconnect(
-                "You logged in from another location".into()
-            ))
-        );
+            Ok(Outgoing::Disconnect(reason)) if reason == "You logged in from another location"
+        ));
         // The older session leaving must not remove the newer one.
         players.leave(&first.uuid, first.session);
         assert_eq!(players.online(), 1);
