@@ -14,8 +14,12 @@ use tokio::sync::{mpsc, watch};
 /// [`Joined::position`].
 #[derive(Debug)]
 pub enum Outgoing {
-    /// Send these columns in one Map Chunk Bulk.
-    Chunks(Vec<ChunkColumn>),
+    /// Send these columns in one Map Chunk Bulk, then report `batch` back
+    /// as written ([`crate::game::WorldRequest::Written`]).
+    Chunks {
+        batch: u64,
+        columns: Vec<ChunkColumn>,
+    },
     /// Unload these columns on the client (D09).
     Unload(Vec<UnloadColumn>),
 }
@@ -206,7 +210,14 @@ mod tests {
         let players = Players::new(20);
         let first = players.join("Alex").unwrap();
         // The world thread filled the first session's queue with chunks.
-        while first.sender.try_send(Outgoing::Chunks(Vec::new())).is_ok() {}
+        while first
+            .sender
+            .try_send(Outgoing::Chunks {
+                batch: 0,
+                columns: Vec::new(),
+            })
+            .is_ok()
+        {}
         let second = players.join("Alex").unwrap();
         assert_eq!(players.online(), 1);
         assert_ne!(first.entity_id, second.entity_id);

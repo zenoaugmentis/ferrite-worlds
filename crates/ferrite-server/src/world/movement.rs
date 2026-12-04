@@ -22,6 +22,12 @@ use super::collision::{Aabb, BlockView, Unavailable, any_non_air, colliding_boxe
 const STEP_HEIGHT: f64 = 0.5;
 /// Half-width of the shrink applied before the "inside a block" checks.
 const SKIN: f64 = 0.0625;
+/// Longest move checked, squared (10 blocks). Vanilla compares a move with
+/// the server-side motion, which is zero without knockback, so its own
+/// limit never fires; this one bounds the collision scan of one packet,
+/// which runs on the shared tick. A vanilla client moves at most about
+/// 4 blocks a tick (terminal falling speed 3.92).
+const MAX_MOVE_SQ: f64 = 100.0;
 /// Packets in the air before "Flying is not enabled on this server".
 const MAX_FLOATING_PACKETS: u32 = 80;
 
@@ -216,10 +222,13 @@ impl Mover {
             self.yaw = yaw;
             self.pitch = pitch;
         }
+        let (dx, dy, dz) = (to_x - self.x, to_y - self.y, to_z - self.z);
+        if dx * dx + dy * dy + dz * dz > MAX_MOVE_SQ {
+            return Ok(self.correct(last_x, last_y, last_z, Correction::MovedTooQuickly));
+        }
         // onUpdateEntity at the old position: water, lava and ladders.
         self.update_environment(view)?;
 
-        let (dx, dy, dz) = (to_x - self.x, to_y - self.y, to_z - self.z);
         let quick = (
             dx.abs().min(self.motion.0.abs()),
             dy.abs().min(self.motion.1.abs()),
@@ -248,9 +257,12 @@ impl Mover {
             view,
             &Aabb::player(to_x, to_y, to_z).contract(SKIN, SKIN, SKIN),
         )?;
+        // A complex shape on the way makes the replay unreliable, so the
+        // distance is not compared then; ending inside a known box is still
+        // corrected.
         let lenient = move_lenient || free_before.lenient || there.lenient;
-        if free_before.boxes.is_empty() && !lenient {
-            if moved_wrongly {
+        if free_before.boxes.is_empty() {
+            if moved_wrongly && !lenient {
                 return Ok(self.correct(last_x, last_y, last_z, Correction::MovedWrongly));
             }
             if !there.boxes.is_empty() {
@@ -315,6 +327,10 @@ impl Mover {
             self.fall_distance *= 0.5;
         }
         let feet = (floor(self.x), floor(body.min_y), floor(self.z));
+        // Above or below the world there is only air.
+        if !(0..256).contains(&feet.1) {
+            return Ok(());
+        }
         let (id, _) = view.block(feet.0, feet.1, feet.2).ok_or(Unavailable {
             x: feet.0,
             z: feet.2,
@@ -600,6 +616,58 @@ mod tests {
             Outcome::Accepted { fall: None }
         );
         assert_eq!((rider.x, rider.y), (0.5, 4.0));
+    }
+
+    #[test]
+    fn stairs_nearby_do_not_let_a_player_into_a_wall() {
+        let mut world = TestWorld::default();
+        world.set(2, 4, 0, 1, 0); // stone wall
+        world.set(2, 4, 1, 1, 0);
+        world.set(1, 4, 1, 53, 0); // stairs the player brushes against
+        let mut mover = confirmed(1.2, 4.0, 0.9, &world);
+        // The stairs make the distance check lenient, but ending inside the
+        // stone is still refused.
+        assert_eq!(
+            mover.process(&at(2.5, 4.0, 0.9, true), &world, SURVIVAL),
+            Outcome::Corrected(Correction::IntoBlock)
+        );
+        assert_eq!((mover.x, mover.z), (1.2, 0.9));
+    }
+
+    #[test]
+    fn above_the_world_is_air() {
+        let world = TestWorld::default();
+        let mut mover = confirmed(0.5, 256.5, 0.5, &world);
+        assert!(matches!(
+            mover.process(&at(0.5, 256.0, 0.5, false), &world, SURVIVAL),
+            Outcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            mover.process(&at(0.5, 255.2, 0.5, false), &world, SURVIVAL),
+            Outcome::Accepted { .. }
+        ));
+    }
+
+    #[test]
+    fn long_moves_are_refused_before_any_block_is_read() {
+        // Every chunk missing: a block read would give ChunkNotReady.
+        let mut world = TestWorld::default();
+        let mut mover = confirmed(0.5, 4.0, 0.5, &world);
+        world
+            .missing_chunks
+            .extend((-1..=70).flat_map(|x| (-1..=1).map(move |z| (x, z))));
+        assert_eq!(
+            mover.process(&at(1000.5, 4.0, 0.5, true), &world, SURVIVAL),
+            Outcome::Corrected(Correction::MovedTooQuickly)
+        );
+        assert_eq!((mover.x, mover.y, mover.z), (0.5, 4.0, 0.5));
+        // A fast fall (terminal speed 3.92 per tick) is still checked.
+        let world = TestWorld::default();
+        let mut mover = confirmed(0.5, 40.0, 0.5, &world);
+        assert!(matches!(
+            mover.process(&at(0.5, 36.08, 0.5, false), &world, SURVIVAL),
+            Outcome::Accepted { .. }
+        ));
     }
 
     #[test]

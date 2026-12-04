@@ -180,12 +180,20 @@ impl Session {
                             .map_err(io::Error::other)??;
                         self.write(&frames).await?;
                     }
-                    Some(Outgoing::Chunks(columns)) => {
+                    Some(Outgoing::Chunks { batch, columns }) => {
+                        let coords = columns.iter().map(|c| (c.x, c.z)).collect();
                         // zlib is CPU work: keep it off the network threads.
                         let frame = tokio::task::spawn_blocking(move || encode_bulk(&columns))
                             .await
                             .map_err(io::Error::other)??;
                         self.write(&frame).await?;
+                        // Only now the client can have these columns: the
+                        // world checks movement against written ones (D09).
+                        let _ = shared.world.send(WorldRequest::Written {
+                            session: self.joined.session,
+                            batch,
+                            columns: coords,
+                        });
                     }
                     None => return Ok(End::Kick(play::SERVER_CLOSED.into())),
                 },

@@ -317,7 +317,9 @@ fn delayed_neighbour_chunk_holds_the_player_until_it_arrives() {
     // Up to the chunk border, then close enough to need chunk (1, 0).
     // Along z first: the wall stands at x = 3 on the spawn row.
     alex.walk((0.5, 4.0, 5.5), true);
-    alex.walk((15.5, 4.0, 5.5), true);
+    for x in 1..=15 {
+        alex.walk((f64::from(x) + 0.5, 4.0, 5.5), true);
+    }
     alex.send((15.8, 4.0, 5.5), true);
     let back = alex.teleport(Duration::from_secs(2)).expect("held");
     assert_eq!(back, (15.5, 4.0, 5.5));

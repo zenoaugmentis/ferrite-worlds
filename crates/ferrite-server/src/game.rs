@@ -43,6 +43,12 @@ pub enum WorldRequest {
         session: SessionId,
         movement: PlayerMovement,
     },
+    /// The network task wrote a chunk batch to the client's socket.
+    Written {
+        session: SessionId,
+        batch: u64,
+        columns: Vec<(i32, i32)>,
+    },
     /// A console line other than `stop`.
     Console(String),
 }
@@ -101,11 +107,11 @@ struct Player {
     view: HashSet<(i32, i32)>,
     /// Chunks of the view still to send, nearest first.
     pending: Vec<(i32, i32)>,
-    /// Chunks queued to the client. Only these count as available for
-    /// movement checks: the client cannot stand on what it does not have.
-    sent: HashSet<(i32, i32)>,
-    /// Columns that left the view and still have to be unloaded on the client.
-    unloads: Vec<UnloadColumn>,
+    /// Columns queued to and written to the client.
+    client: ClientChunks,
+    /// Columns that left the view and still have to be unloaded on the
+    /// client, with what the client had of them (to restore on re-entry).
+    unloads: Vec<(UnloadColumn, Held)>,
     /// Position of the last recentring.
     managed: (f64, f64),
     /// Chunks this player found in the loader when it first needed them.
@@ -131,16 +137,84 @@ pub struct Game {
     tick: u64,
 }
 
-/// Blocks a player may be checked against: loaded and already sent to them.
+/// What one client has of each column: queued to its connection, and
+/// written to its socket. Movement is checked only against written columns:
+/// until then the client cannot stand on them.
+#[derive(Default)]
+struct ClientChunks {
+    /// Queued or written columns and the batch that carries each.
+    queued: HashMap<(i32, i32), u64>,
+    written: HashSet<(i32, i32)>,
+    next_batch: u64,
+}
+
+/// A column's state with the client when it left the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    batch: u64,
+    written: bool,
+}
+
+impl ClientChunks {
+    fn queue(&mut self, columns: &[(i32, i32)]) -> u64 {
+        let batch = self.next_batch;
+        self.next_batch += 1;
+        for &column in columns {
+            self.queued.insert(column, batch);
+        }
+        batch
+    }
+
+    /// A batch reached the socket. A column queued again since (after an
+    /// unload) waits for its own batch.
+    fn written(&mut self, batch: u64, columns: &[(i32, i32)]) {
+        for column in columns {
+            if self.queued.get(column) == Some(&batch) {
+                self.written.insert(*column);
+            }
+        }
+    }
+
+    fn has(&self, column: (i32, i32)) -> bool {
+        self.written.contains(&column)
+    }
+
+    #[cfg(test)]
+    fn is_queued(&self, column: (i32, i32)) -> bool {
+        self.queued.contains_key(&column)
+    }
+
+    /// Forgets a column leaving the view; `Some` if the client may have it
+    /// and it must be unloaded there.
+    fn forget(&mut self, column: (i32, i32)) -> Option<Held> {
+        let batch = self.queued.remove(&column)?;
+        let written = self.written.remove(&column);
+        Some(Held { batch, written })
+    }
+
+    /// A column back in view before its unload went out.
+    fn restore(&mut self, column: (i32, i32), held: Held) {
+        self.queued.insert(column, held.batch);
+        if held.written {
+            self.written.insert(column);
+        }
+    }
+}
+
+/// Blocks a player may be checked against: loaded and written to them.
 struct PlayerView<'a> {
     loader: &'a ChunkLoader,
-    sent: &'a HashSet<(i32, i32)>,
+    client: &'a ClientChunks,
 }
 
 impl BlockView for PlayerView<'_> {
     fn block(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+        // Above and below the world there is only air, in every column.
+        if !(0..256).contains(&y) {
+            return Some((0, 0));
+        }
         let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        if !self.sent.contains(&(cx, cz)) {
+        if !self.client.has((cx, cz)) {
             return None;
         }
         match self.loader.state(overworld(cx, cz)) {
@@ -185,6 +259,15 @@ impl Game {
                 } => self.join(session, name, outbox, position, kick),
                 WorldRequest::Leave { session } => self.leave(session),
                 WorldRequest::Move { session, movement } => self.movement(session, movement),
+                WorldRequest::Written {
+                    session,
+                    batch,
+                    columns,
+                } => {
+                    if let Some(player) = self.players.get_mut(&session) {
+                        player.client.written(batch, &columns);
+                    }
+                }
                 WorldRequest::Console(line) => self.console(&line),
             }
         }
@@ -222,7 +305,7 @@ impl Game {
                 mover: None,
                 view: HashSet::new(),
                 pending: Vec::new(),
-                sent: HashSet::new(),
+                client: ClientChunks::default(),
                 unloads: Vec::new(),
                 managed: (0.0, 0.0),
                 seen: HashSet::new(),
@@ -334,7 +417,7 @@ impl Game {
         };
         let view = PlayerView {
             loader: &self.loader,
-            sent: &player.sent,
+            client: &player.client,
         };
         let packet = MovePacket {
             position: movement.position,
@@ -407,25 +490,26 @@ impl Game {
         for &chunk in &released {
             player.view.remove(&chunk);
             player.pending.retain(|&pending| pending != chunk);
-            if player.sent.remove(&chunk) {
+            if let Some(held) = player.client.forget(chunk) {
                 let biomes = match self.loader.state(overworld(chunk.0, chunk.1)) {
                     Some(ChunkState::Ready(column)) => column.biomes(),
                     _ => [255; 256],
                 };
-                player.unloads.push(UnloadColumn {
+                let unload = UnloadColumn {
                     x: chunk.0,
                     z: chunk.1,
                     biomes: Box::new(biomes),
-                });
+                };
+                player.unloads.push((unload, held));
             }
         }
         let mut added = Vec::new();
         for chunk in square {
             if player.view.insert(chunk) {
                 // A column re-entering before its unload went out stays.
-                if let Some(index) = player.unloads.iter().position(|u| (u.x, u.z) == chunk) {
-                    player.unloads.remove(index);
-                    player.sent.insert(chunk);
+                if let Some(index) = player.unloads.iter().position(|(u, _)| (u.x, u.z) == chunk) {
+                    let (_, held) = player.unloads.remove(index);
+                    player.client.restore(chunk, held);
                 } else {
                     player.pending.push(chunk);
                 }
@@ -450,11 +534,9 @@ impl Game {
         if player.unloads.is_empty() {
             return;
         }
-        let columns = std::mem::take(&mut player.unloads);
-        if let Err(TrySendError::Full(Outgoing::Unload(columns))) =
-            player.outbox.try_send(Outgoing::Unload(columns))
-        {
-            player.unloads = columns;
+        let columns = player.unloads.iter().map(|(u, _)| u.clone()).collect();
+        if player.outbox.try_send(Outgoing::Unload(columns)).is_ok() {
+            player.unloads.clear();
         }
     }
 
@@ -536,10 +618,17 @@ impl Game {
         if !batch.is_empty() {
             let count = batch.len();
             let coords: Vec<(i32, i32)> = batch.iter().map(|c| (c.x, c.z)).collect();
-            match player.outbox.try_send(Outgoing::Chunks(batch)) {
+            // The batch number is taken only when the send succeeds.
+            let number = player.client.next_batch;
+            let message = Outgoing::Chunks {
+                batch: number,
+                columns: batch,
+            };
+            match player.outbox.try_send(message) {
                 Ok(()) => {
                     player.stats.sent += count;
-                    player.sent.extend(coords);
+                    let queued = player.client.queue(&coords);
+                    debug_assert_eq!(queued, number);
                 }
                 Err(TrySendError::Full(_)) => {
                     // The connection is behind: keep the columns for next tick.
@@ -658,6 +747,32 @@ mod tests {
                 .all(|&(x, z)| (x - 2).abs() + (z + 3).abs() == 1)
         );
         assert_eq!(view_square(0, 0, 10).len(), 441);
+    }
+
+    #[test]
+    fn columns_count_only_once_written() {
+        let mut client = ClientChunks::default();
+        let first = client.queue(&[(0, 0), (1, 0)]);
+        // Queued but still in the connection's queue: not available.
+        assert!(client.is_queued((0, 0)) && !client.has((0, 0)));
+        client.written(first, &[(0, 0), (1, 0)]);
+        assert!(client.has((0, 0)) && client.has((1, 0)));
+
+        // (1, 0) leaves the view, comes back before its unload is sent.
+        let held = client.forget((1, 0)).unwrap();
+        assert!(!client.has((1, 0)));
+        client.restore((1, 0), held);
+        assert!(client.has((1, 0)));
+
+        // (0, 0) is unloaded and queued again; the old batch's report must
+        // not mark the new copy as written.
+        client.forget((0, 0)).unwrap();
+        let second = client.queue(&[(0, 0)]);
+        client.written(first, &[(0, 0)]);
+        assert!(!client.has((0, 0)));
+        client.written(second, &[(0, 0)]);
+        assert!(client.has((0, 0)));
+        assert_eq!(client.forget((5, 5)), None);
     }
 
     #[test]

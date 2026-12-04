@@ -195,7 +195,23 @@ pub fn colliding_boxes(view: &impl BlockView, query: &Aabb) -> Result<Collision,
                 let (id, meta) = view.block(x, y, z).ok_or(Unavailable { x, z })?;
                 match shape(view, x, y, z, id, meta) {
                     Shape::Empty => {}
-                    Shape::Lenient => found.lenient = true,
+                    // Only a complex block the query actually reaches counts
+                    // (its whole cell; fences and walls stand 1.5 high).
+                    Shape::Lenient => {
+                        let height = if matches!(id, 85 | 113 | 139) {
+                            1.5
+                        } else {
+                            1.0
+                        };
+                        let cell = Aabb::new(0.0, 0.0, 0.0, 1.0, height, 1.0).offset(
+                            f64::from(x),
+                            f64::from(y),
+                            f64::from(z),
+                        );
+                        if cell.intersects(query) {
+                            found.lenient = true;
+                        }
+                    }
                     Shape::Boxes(boxes) => {
                         for b in boxes {
                             let b = b.offset(f64::from(x), f64::from(y), f64::from(z));
@@ -443,6 +459,9 @@ pub(crate) mod tests {
 
     impl BlockView for TestWorld {
         fn block(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+            if !(0..256).contains(&y) {
+                return None; // as Chunk::block
+            }
             if self
                 .missing_chunks
                 .contains(&(x.div_euclid(16), z.div_euclid(16)))
@@ -473,10 +492,14 @@ pub(crate) mod tests {
     fn colliding_boxes_include_fence_height_and_flag_lenient_shapes() {
         let mut world = TestWorld::default();
         world.set(1, 4, 0, 107, 0); // closed gate, 1.5 high
-        world.set(0, 4, 1, 53, 0); // stairs
+        world.set(0, 5, 1, 53, 0); // stairs
         let query = Aabb::player(0.5, 5.2, 0.5).expand(0.6, 0.0, 0.6);
         let found = colliding_boxes(&world, &query).unwrap();
         assert!(found.lenient);
+        // A complex block next to the query but not reached by it is not.
+        world.set(0, 5, 1, 0, 0);
+        world.set(0, 5, 2, 53, 0);
+        assert!(!colliding_boxes(&world, &query).unwrap().lenient);
         assert!(found.boxes.iter().any(|b| b.max_y == 5.5));
         world.missing_chunks.push((-1, 0));
         assert_eq!(
