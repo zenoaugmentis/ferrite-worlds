@@ -1,4 +1,6 @@
+pub mod collision;
 pub mod loading;
+pub mod movement;
 mod region;
 pub mod spawn;
 pub mod tick;
@@ -293,6 +295,12 @@ impl Chunk {
             block_light: nibble(Some(&section.block_light), index),
             sky_light: nibble(section.sky_light.as_deref(), index),
         })
+    }
+
+    /// The 256 biome bytes as the network column carries them (255 when
+    /// the chunk stores none).
+    pub fn biomes(&self) -> [u8; 256] {
+        self.biomes.unwrap_or([255; 256])
     }
 
     pub fn biome(&self, x: i32, z: i32) -> Option<u8> {

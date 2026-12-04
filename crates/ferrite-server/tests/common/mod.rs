@@ -92,6 +92,21 @@ impl Server {
         }
     }
 
+    /// Types a console command.
+    pub fn command(&mut self, line: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(
+                format!(
+                    "{line}
+"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+
     /// Sends `stop` and returns the remaining log once the server exited.
     pub fn stop(mut self) -> Vec<String> {
         self.child
@@ -192,6 +207,40 @@ impl PlayReader {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return None,
                 Ok(n) => self.decoder.feed(&chunk[..n]),
+                Err(error) => panic!("read from server: {error}"),
+            }
+        }
+    }
+
+    /// The next frame if one arrives within `wait`; `None` on timeout.
+    /// Panics if the server closes the connection.
+    pub fn next_within(&mut self, wait: Duration) -> Option<Frame> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(frame) = self.decoder.next_frame().expect("valid frame") {
+                return Some(frame);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            let read = self.stream.read(&mut chunk);
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            match read {
+                Ok(0) => panic!("server closed the connection"),
+                Ok(n) => self.decoder.feed(&chunk[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return None;
+                }
                 Err(error) => panic!("read from server: {error}"),
             }
         }

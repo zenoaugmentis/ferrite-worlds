@@ -174,6 +174,8 @@ struct Joined {
     /// Column coordinates per bulk, in arrival order.
     bulks: Vec<Vec<(i32, i32)>>,
     columns: HashMap<(i32, i32), Vec<u8>>,
+    /// The open connection: dropping it makes the player leave.
+    session: PlayReader,
 }
 
 fn join(server: &Server, name: &str, expected_columns: usize) -> Joined {
@@ -221,6 +223,7 @@ fn join(server: &Server, name: &str, expected_columns: usize) -> Joined {
         position,
         bulks,
         columns,
+        session,
     }
 }
 
@@ -273,6 +276,16 @@ fn client_gets_level_settings_spawn_and_view_square() {
     );
     let line = server.expect_log("Sent 47 chunks to Steve");
     assert!(line.contains("49 from cache, 0 from disk"), "{line}");
+
+    // D09: once nobody views them, chunks leave memory and are read again.
+    drop(joined.session);
+    drop(again.session);
+    server.expect_log("Alex left the game");
+    server.expect_log("Steve left the game");
+    let _ = join(&server, "Bob", expected.len());
+    let line = server.expect_log("Sent 47 chunks to Bob");
+    // The spawn column is requested while placing Bob, as for Alex.
+    assert!(line.contains("1 from cache, 48 from disk"), "{line}");
 }
 
 #[test]

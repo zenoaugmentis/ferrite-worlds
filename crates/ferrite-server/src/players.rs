@@ -9,14 +9,24 @@ use ferrite_server::world::Chunk;
 use md5::{Digest, Md5};
 use tokio::sync::{mpsc, watch};
 
-/// Messages from the world thread to one player's connection task. A kick
-/// does not go through this queue: see [`Joined::kicked`].
+/// Messages from the world thread to one player's connection task. Kicks
+/// and teleports do not go through this queue: see [`Joined::kicked`] and
+/// [`Joined::position`].
 #[derive(Debug)]
 pub enum Outgoing {
-    /// The world placed the player: send Player Position And Look.
-    Position(PlayerPosition),
     /// Send these columns in one Map Chunk Bulk.
     Chunks(Vec<ChunkColumn>),
+    /// Unload these columns on the client (D09).
+    Unload(Vec<UnloadColumn>),
+}
+
+/// A column that left the player's view, with the biomes vanilla repeats
+/// in the unload packet.
+#[derive(Debug, Clone)]
+pub struct UnloadColumn {
+    pub x: i32,
+    pub z: i32,
+    pub biomes: Box<[u8; 256]>,
 }
 
 /// A loaded chunk on its way to a player.
@@ -65,6 +75,12 @@ pub struct Joined {
     /// Becomes `Some(reason)` when the server disconnects this session. It is
     /// separate from `outbox`, so a kick arrives even when chunks fill it.
     pub kicked: watch::Receiver<Option<String>>,
+    /// The sending end of `kicked`, for the world thread (D09 kicks).
+    pub kick: Arc<watch::Sender<Option<String>>>,
+    /// The latest Player Position And Look the world wants the client to
+    /// take; only the newest matters, so it never queues behind chunks.
+    pub position: watch::Receiver<Option<PlayerPosition>>,
+    pub position_sender: watch::Sender<Option<PlayerPosition>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,7 +90,7 @@ pub enum JoinError {
 
 struct Entry {
     session: SessionId,
-    kick: watch::Sender<Option<String>>,
+    kick: Arc<watch::Sender<Option<String>>>,
 }
 
 #[derive(Default)]
@@ -121,7 +137,13 @@ impl Players {
         let entity_id = inner.next_entity_id;
         inner.next_entity_id = inner.next_entity_id.wrapping_add(1);
         let (kick, kicked) = watch::channel(None);
-        if let Some(previous) = inner.by_uuid.insert(uuid.clone(), Entry { session, kick }) {
+        let kick = Arc::new(kick);
+        let (position_sender, position) = watch::channel(None);
+        let entry = Entry {
+            session,
+            kick: Arc::clone(&kick),
+        };
+        if let Some(previous) = inner.by_uuid.insert(uuid.clone(), entry) {
             // The value stays readable after the sender is dropped here.
             let reason = ferrite_protocol::play::DUPLICATE_LOGIN.to_owned();
             previous.kick.send_replace(Some(reason));
@@ -133,6 +155,9 @@ impl Players {
             outbox,
             sender,
             kicked,
+            kick,
+            position,
+            position_sender,
         })
     }
 
