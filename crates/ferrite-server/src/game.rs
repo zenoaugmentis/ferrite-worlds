@@ -111,7 +111,7 @@ struct Player {
     client: ClientChunks,
     /// Columns that left the view and still have to be unloaded on the
     /// client, with what the client had of them (to restore on re-entry).
-    unloads: Vec<(UnloadColumn, Held)>,
+    unloads: Vec<UnloadColumn>,
     /// Position of the last recentring.
     managed: (f64, f64),
     /// Chunks this player found in the loader when it first needed them.
@@ -145,10 +145,13 @@ struct ClientChunks {
     /// Queued or written columns and the batch that carries each.
     queued: HashMap<(i32, i32), u64>,
     written: HashSet<(i32, i32)>,
+    /// Columns that left the view and whose unload is not queued yet. They
+    /// keep receiving write reports, so a column coming back stays exact.
+    leaving: HashMap<(i32, i32), Held>,
     next_batch: u64,
 }
 
-/// A column's state with the client when it left the view.
+/// What the client has of a column that left the view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
     batch: u64,
@@ -171,6 +174,10 @@ impl ClientChunks {
         for column in columns {
             if self.queued.get(column) == Some(&batch) {
                 self.written.insert(*column);
+            } else if let Some(held) = self.leaving.get_mut(column)
+                && held.batch == batch
+            {
+                held.written = true;
             }
         }
     }
@@ -184,19 +191,35 @@ impl ClientChunks {
         self.queued.contains_key(&column)
     }
 
-    /// Forgets a column leaving the view; `Some` if the client may have it
-    /// and it must be unloaded there.
-    fn forget(&mut self, column: (i32, i32)) -> Option<Held> {
-        let batch = self.queued.remove(&column)?;
+    /// A column leaves the view; `true` if the client may have it and it
+    /// must be unloaded there.
+    fn leave(&mut self, column: (i32, i32)) -> bool {
+        let Some(batch) = self.queued.remove(&column) else {
+            return false;
+        };
         let written = self.written.remove(&column);
-        Some(Held { batch, written })
+        self.leaving.insert(column, Held { batch, written });
+        true
     }
 
-    /// A column back in view before its unload went out.
-    fn restore(&mut self, column: (i32, i32), held: Held) {
+    /// A column back in view before its unload was queued: it stays with
+    /// the client as it is (`true`), with no new send needed.
+    fn come_back(&mut self, column: (i32, i32)) -> bool {
+        let Some(held) = self.leaving.remove(&column) else {
+            return false;
+        };
         self.queued.insert(column, held.batch);
         if held.written {
             self.written.insert(column);
+        }
+        true
+    }
+
+    /// The unloads of these columns are queued: later reports of their old
+    /// batches no longer count.
+    fn unloaded(&mut self, columns: impl IntoIterator<Item = (i32, i32)>) {
+        for column in columns {
+            self.leaving.remove(&column);
         }
     }
 }
@@ -490,7 +513,7 @@ impl Game {
         for &chunk in &released {
             player.view.remove(&chunk);
             player.pending.retain(|&pending| pending != chunk);
-            if let Some(held) = player.client.forget(chunk) {
+            if player.client.leave(chunk) {
                 let biomes = match self.loader.state(overworld(chunk.0, chunk.1)) {
                     Some(ChunkState::Ready(column)) => column.biomes(),
                     _ => [255; 256],
@@ -500,16 +523,15 @@ impl Game {
                     z: chunk.1,
                     biomes: Box::new(biomes),
                 };
-                player.unloads.push((unload, held));
+                player.unloads.push(unload);
             }
         }
         let mut added = Vec::new();
         for chunk in square {
             if player.view.insert(chunk) {
                 // A column re-entering before its unload went out stays.
-                if let Some(index) = player.unloads.iter().position(|(u, _)| (u.x, u.z) == chunk) {
-                    let (_, held) = player.unloads.remove(index);
-                    player.client.restore(chunk, held);
+                if player.client.come_back(chunk) {
+                    player.unloads.retain(|u| (u.x, u.z) != chunk);
                 } else {
                     player.pending.push(chunk);
                 }
@@ -534,9 +556,12 @@ impl Game {
         if player.unloads.is_empty() {
             return;
         }
-        let columns = player.unloads.iter().map(|(u, _)| u.clone()).collect();
-        if player.outbox.try_send(Outgoing::Unload(columns)).is_ok() {
-            player.unloads.clear();
+        let columns = std::mem::take(&mut player.unloads);
+        let coords: Vec<(i32, i32)> = columns.iter().map(|u| (u.x, u.z)).collect();
+        match player.outbox.try_send(Outgoing::Unload(columns)) {
+            Ok(()) => player.client.unloaded(coords),
+            Err(TrySendError::Full(Outgoing::Unload(columns))) => player.unloads = columns,
+            Err(_) => {}
         }
     }
 
@@ -758,21 +783,41 @@ mod tests {
         client.written(first, &[(0, 0), (1, 0)]);
         assert!(client.has((0, 0)) && client.has((1, 0)));
 
-        // (1, 0) leaves the view, comes back before its unload is sent.
-        let held = client.forget((1, 0)).unwrap();
+        // (1, 0) leaves the view, comes back before its unload is queued.
+        assert!(client.leave((1, 0)));
         assert!(!client.has((1, 0)));
-        client.restore((1, 0), held);
+        assert!(client.come_back((1, 0)));
         assert!(client.has((1, 0)));
 
         // (0, 0) is unloaded and queued again; the old batch's report must
         // not mark the new copy as written.
-        client.forget((0, 0)).unwrap();
+        assert!(client.leave((0, 0)));
+        client.unloaded([(0, 0)]);
+        assert!(!client.come_back((0, 0)));
         let second = client.queue(&[(0, 0)]);
         client.written(first, &[(0, 0)]);
         assert!(!client.has((0, 0)));
         client.written(second, &[(0, 0)]);
         assert!(client.has((0, 0)));
-        assert_eq!(client.forget((5, 5)), None);
+        assert!(!client.leave((5, 5)));
+    }
+
+    #[test]
+    fn write_report_while_out_of_view_is_kept() {
+        // Review case: queued, out of view, written, back in view.
+        let mut client = ClientChunks::default();
+        let batch = client.queue(&[(2, 0)]);
+        assert!(client.leave((2, 0)));
+        client.written(batch, &[(2, 0)]);
+        assert!(client.come_back((2, 0)));
+        assert!(client.has((2, 0)));
+        // Not written when it came back: the report afterwards counts.
+        let batch = client.queue(&[(3, 0)]);
+        assert!(client.leave((3, 0)));
+        assert!(client.come_back((3, 0)));
+        assert!(!client.has((3, 0)));
+        client.written(batch, &[(3, 0)]);
+        assert!(client.has((3, 0)));
     }
 
     #[test]

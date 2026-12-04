@@ -250,6 +250,12 @@ impl Mover {
         let (ex, ez) = (to_x - self.x, to_z - self.z);
         // Vanilla clears the Y difference unconditionally (`d5 > -0.5 || d5 < 0.5`).
         let moved_wrongly = ex * ex + ez * ez > 0.0625 && !rules.creative;
+        // The replay sees only known boxes. A complex shape can stop the
+        // client earlier than the replay, never let it further: going
+        // further than the known boxes allow is wrong even then.
+        let replayed = (self.x - last_x).hypot(self.z - last_z);
+        let claimed = (to_x - last_x).hypot(to_z - last_z);
+        let past_known_boxes = claimed - replayed > 0.25 && !rules.creative;
         self.x = to_x;
         self.y = to_y;
         self.z = to_z;
@@ -262,7 +268,7 @@ impl Mover {
         // corrected.
         let lenient = move_lenient || free_before.lenient || there.lenient;
         if free_before.boxes.is_empty() {
-            if moved_wrongly && !lenient {
+            if moved_wrongly && (!lenient || past_known_boxes) {
                 return Ok(self.correct(last_x, last_y, last_z, Correction::MovedWrongly));
             }
             if !there.boxes.is_empty() {
@@ -625,13 +631,33 @@ mod tests {
         world.set(2, 4, 1, 1, 0);
         world.set(1, 4, 1, 53, 0); // stairs the player brushes against
         let mut mover = confirmed(1.2, 4.0, 0.9, &world);
-        // The stairs make the distance check lenient, but ending inside the
-        // stone is still refused.
-        assert_eq!(
+        // Ending inside the stone beside the stairs is refused.
+        assert!(matches!(
             mover.process(&at(2.5, 4.0, 0.9, true), &world, SURVIVAL),
-            Outcome::Corrected(Correction::IntoBlock)
+            Outcome::Corrected(Correction::MovedWrongly | Correction::IntoBlock)
+        ));
+        assert_eq!((mover.x, mover.z), (1.2, 0.9));
+    }
+
+    #[test]
+    fn stairs_on_the_way_do_not_let_a_player_through_a_wall() {
+        // Review case: the move touches stairs and ends behind the wall.
+        let mut world = TestWorld::default();
+        world.set(2, 4, 0, 1, 0);
+        world.set(2, 4, 1, 1, 0);
+        world.set(1, 4, 1, 53, 0);
+        let mut mover = confirmed(1.2, 4.0, 0.9, &world);
+        assert_eq!(
+            mover.process(&at(3.5, 4.0, 0.9, true), &world, SURVIVAL),
+            Outcome::Corrected(Correction::MovedWrongly)
         );
         assert_eq!((mover.x, mover.z), (1.2, 0.9));
+        // Stopped short by the stairs' own shape: trusted.
+        let mut mover = confirmed(0.5, 4.0, 1.5, &world);
+        assert!(matches!(
+            mover.process(&at(0.69, 4.0, 1.5, true), &world, SURVIVAL),
+            Outcome::Accepted { .. }
+        ));
     }
 
     #[test]
