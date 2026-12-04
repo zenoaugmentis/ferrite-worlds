@@ -1,7 +1,7 @@
 //! The world side of a player's arrival (D08), run on the tick thread:
 //! place the player like vanilla 1.7.10, then send the chunks of the view
 //! square around them, nearest first, at most one Map Chunk Bulk of 5
-//! columns per player per tick. Streaming on movement is D09.
+//! columns per player per tick. Movement is not handled yet (D09).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
