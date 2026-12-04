@@ -1,5 +1,6 @@
 pub mod loading;
 mod region;
+pub mod spawn;
 pub mod tick;
 
 use std::collections::HashMap;
@@ -71,6 +72,45 @@ impl WorldReader {
         self.level_data.as_ref()
     }
 
+    /// The `level.dat` fields a joining player needs. Missing fields (or a
+    /// world without level.dat) fall back to a new vanilla world's values.
+    pub fn level_info(&self) -> LevelInfo {
+        let data = match self.level_data.as_ref().and_then(|root| root.get("Data")) {
+            Some(Value::Compound(data)) => Some(data),
+            _ => None,
+        };
+        let int = |name: &str, default: i32| match data.and_then(|data| data.get(name)) {
+            Some(Value::Int(value)) => *value,
+            _ => default,
+        };
+        LevelInfo {
+            spawn: (int("SpawnX", 0), int("SpawnY", 64), int("SpawnZ", 0)),
+            game_type: int("GameType", 0),
+            generator_name: match data.and_then(|data| data.get("generatorName")) {
+                Some(Value::String(name)) => name.clone(),
+                _ => "default".into(),
+            },
+            hardcore: matches!(
+                data.and_then(|data| data.get("hardcore")),
+                Some(Value::Byte(value)) if *value != 0
+            ),
+        }
+    }
+}
+
+/// World settings from `level.dat` that the network layer sends to players.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelInfo {
+    /// World spawn block (SpawnX, SpawnY, SpawnZ).
+    pub spawn: (i32, i32, i32),
+    /// 0 survival, 1 creative, 2 adventure.
+    pub game_type: i32,
+    /// The level type Join Game reports: `default`, `flat`, `largeBiomes`, …
+    pub generator_name: String,
+    pub hardcore: bool,
+}
+
+impl WorldReader {
     /// Loads one chunk by world chunk coordinates from the selected dimension.
     pub fn read_chunk(&self, dimension: Dimension, x: i32, z: i32) -> io::Result<Option<Chunk>> {
         let path = self
@@ -104,6 +144,19 @@ pub struct Chunk {
     sections: [Option<Section>; 16],
     biomes: Option<[u8; 256]>,
     dimension: Dimension,
+    terrain_populated: bool,
+    light_populated: bool,
+}
+
+/// One chunk column in the network layout of protocol 5 (ground-up).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkColumn {
+    /// Sections present in `data`, bit `y` for section `y`.
+    pub primary_bitmap: u16,
+    /// Sections that also carry an Add (block ID high bits) array.
+    pub add_bitmap: u16,
+    /// Uncompressed column data.
+    pub data: Vec<u8>,
 }
 
 impl Chunk {
@@ -137,11 +190,77 @@ impl Chunk {
             }
         }
         let biomes = byte_array(level.remove("Biomes"), "Biomes")?;
+        // A missing flag reads as 0, as in vanilla's NBT getBoolean.
+        let flag = |name: &str| matches!(level.get(name), Some(Value::Byte(value)) if *value != 0);
         Ok(Self {
             sections,
             biomes,
             dimension,
+            terrain_populated: flag("TerrainPopulated"),
+            light_populated: flag("LightPopulated"),
         })
+    }
+
+    /// Vanilla 1.7.10 sends a chunk to a player only once it is populated and
+    /// lit (D08 capture: unsent chunks of the view square had LightPopulated 0).
+    pub fn ready_for_client(&self) -> bool {
+        self.terrain_populated && self.light_populated
+    }
+
+    /// Y index of the highest stored section, as vanilla's getTopFilledSegment
+    /// sees it (stored, even if all air). `None` for a chunk without sections.
+    pub fn top_section(&self) -> Option<usize> {
+        self.section_ys().last()
+    }
+
+    /// The column as protocol 5 sends it in Chunk Data and Map Chunk Bulk with
+    /// ground-up continuous set, following vanilla 1.7.10: sections that hold
+    /// only air are left out; the arrays are grouped by kind over all sent
+    /// sections — block IDs, metadata, block light, sky light (Overworld only),
+    /// then Add arrays — and the 256 biome bytes come last.
+    pub fn network_column(&self) -> NetworkColumn {
+        let sent: Vec<(usize, &Section)> = self
+            .sections
+            .iter()
+            .enumerate()
+            .filter_map(|(y, section)| section.as_ref().map(|section| (y, section)))
+            .filter(|(_, section)| !section.is_empty())
+            .collect();
+        let mut primary_bitmap = 0;
+        let mut add_bitmap = 0;
+        for (y, section) in &sent {
+            primary_bitmap |= 1 << y;
+            if section.add.is_some() {
+                add_bitmap |= 1 << y;
+            }
+        }
+        let mut data = Vec::with_capacity(sent.len() * (4096 + 4 * 2048) + 256);
+        for (_, section) in &sent {
+            data.extend_from_slice(&section.blocks[..]);
+        }
+        for (_, section) in &sent {
+            data.extend_from_slice(&section.data[..]);
+        }
+        for (_, section) in &sent {
+            data.extend_from_slice(&section.block_light[..]);
+        }
+        if self.dimension.has_sky() {
+            for (_, section) in &sent {
+                // Overworld sections always have SkyLight (checked on decode).
+                data.extend_from_slice(&section.sky_light.as_deref().unwrap_or(&[0; 2048])[..]);
+            }
+        }
+        for (_, section) in &sent {
+            if let Some(add) = &section.add {
+                data.extend_from_slice(&add[..]);
+            }
+        }
+        data.extend_from_slice(self.biomes.as_ref().unwrap_or(&[255; 256]));
+        NetworkColumn {
+            primary_bitmap,
+            add_bitmap,
+            data,
+        }
     }
 
     pub fn section_ys(&self) -> impl Iterator<Item = usize> + '_ {
@@ -191,6 +310,15 @@ struct Section {
 }
 
 impl Section {
+    /// No non-air block (vanilla's blockRefCount == 0); light does not count.
+    fn is_empty(&self) -> bool {
+        self.blocks.iter().all(|&id| id == 0)
+            && self
+                .add
+                .as_ref()
+                .is_none_or(|add| add.iter().all(|&high| high == 0))
+    }
+
     fn decode(data: &mut Compound, dimension: Dimension) -> io::Result<Self> {
         let sky_light = byte_array(data.remove("SkyLight"), "SkyLight")?.map(Box::new);
         if dimension.has_sky() && sky_light.is_none() {
@@ -333,6 +461,68 @@ mod tests {
 
         let nether = Chunk::decode(&bytes, Dimension::Nether, 3, -2).unwrap();
         assert_eq!(nether.block(0, 32, 0).unwrap().sky_light, 0);
+    }
+
+    /// A section that holds only air (but has light): vanilla does not send it.
+    fn air_section(y: i8) -> Value {
+        let Value::Compound(mut data) = section(y) else {
+            unreachable!()
+        };
+        data.insert(
+            "Blocks".into(),
+            Value::ByteArray(ByteArray::new(vec![0; 4096])),
+        );
+        data.insert(
+            "Add".into(),
+            Value::ByteArray(ByteArray::new(vec![0; 2048])),
+        );
+        Value::Compound(data)
+    }
+
+    #[test]
+    fn network_column_follows_vanilla_layout() {
+        let bytes = chunk_nbt(vec![section(3), air_section(1), section(0)]);
+        let chunk = Chunk::decode(&bytes, Dimension::Overworld, 3, -2).unwrap();
+        // Missing LightPopulated / TerrainPopulated: not ready for a client.
+        assert!(!chunk.ready_for_client());
+        assert_eq!(chunk.top_section(), Some(3));
+
+        let column = chunk.network_column();
+        // The all-air section 1 is left out; both sent sections carry Add.
+        assert_eq!(column.primary_bitmap, 0b1001);
+        assert_eq!(column.add_bitmap, 0b1001);
+        let n = 2;
+        assert_eq!(column.data.len(), n * (4096 + 4 * 2048) + 256);
+        // Grouped by kind: blocks of both sections, then metadata, block
+        // light, sky light and Add of both, then biomes.
+        assert_eq!(&column.data[..2], &[0xff, 0xb4]);
+        assert_eq!(&column.data[4096..4098], &[0xff, 0xb4]);
+        let meta = 4096 * n;
+        assert!(
+            column.data[meta..meta + 2048 * n]
+                .iter()
+                .all(|&b| b == 0x2e)
+        );
+        let block_light = meta + 2048 * n;
+        assert!(
+            column.data[block_light..block_light + 2048 * n]
+                .iter()
+                .all(|&b| b == 0x64)
+        );
+        let sky = block_light + 2048 * n;
+        assert!(column.data[sky..sky + 2048 * n].iter().all(|&b| b == 0x43));
+        let add = sky + 2048 * n;
+        assert_eq!(column.data[add], 0x4f);
+        assert_eq!(column.data[add + 2048], 0x4f);
+        let biomes = add + 2048 * n;
+        assert_eq!(&column.data[biomes..biomes + 2], &[0, 255]);
+
+        // Nether: no sky light arrays.
+        let nether = Chunk::decode(&bytes, Dimension::Nether, 3, -2).unwrap();
+        assert_eq!(
+            nether.network_column().data.len(),
+            n * (4096 + 3 * 2048) + 256
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 
@@ -21,7 +22,8 @@ pub enum RequestStatus {
 
 pub enum ChunkState {
     Loading,
-    Ready(Box<Chunk>),
+    /// Shared so that a loaded chunk can go to players without a copy (D08).
+    Ready(Arc<Chunk>),
     Missing,
     Failed(io::Error),
 }
@@ -147,7 +149,7 @@ impl ChunkLoader {
             }
 
             entry.state = match completion.result {
-                Ok(Some(chunk)) => ChunkState::Ready(Box::new(chunk)),
+                Ok(Some(chunk)) => ChunkState::Ready(Arc::new(chunk)),
                 Ok(None) => ChunkState::Missing,
                 Err(error) => ChunkState::Failed(error),
             };
@@ -178,6 +180,8 @@ mod tests {
             sections: std::array::from_fn(|_| None),
             biomes: None,
             dimension: key.dimension,
+            terrain_populated: true,
+            light_populated: true,
         }
     }
 

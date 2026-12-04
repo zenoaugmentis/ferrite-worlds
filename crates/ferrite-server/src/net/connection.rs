@@ -177,6 +177,7 @@ impl Connection<'_> {
             joined,
             stream: self.stream,
             decoder: self.decoder,
+            writing: false,
         };
         session.run(self.shared).await
     }

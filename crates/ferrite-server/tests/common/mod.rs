@@ -20,14 +20,23 @@ pub struct Server {
     pub log: mpsc::Receiver<String>,
 }
 
+/// A fresh, not yet created directory under the system temp directory.
+pub fn temp_world_dir() -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("ferrite server test {} {nanos}", process::id()))
+}
+
 impl Server {
     pub fn start(extra: &[&str]) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let world_dir =
-            std::env::temp_dir().join(format!("ferrite server test {} {nanos}", process::id()));
+        Self::start_in(temp_world_dir(), extra)
+    }
+
+    /// Starts the server on `world_dir`, which the server removes from disk
+    /// when the test ends.
+    pub fn start_in(world_dir: std::path::PathBuf, extra: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferrite-server"))
             .arg("--world-dir")
             .arg(&world_dir)

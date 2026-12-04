@@ -1,0 +1,315 @@
+//! D08: a vanilla client's view of a stored world — Join Game and Spawn
+//! Position from level.dat, the spawn position, and the chunks of the view
+//! square in Map Chunk Bulk, on a synthetic Anvil world written by the test.
+
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use common::{PlayReader, Server, handshake, login_start, temp_world_dir};
+use fastnbt::{ByteArray, Value};
+use ferrite_protocol::PayloadReader;
+use ferrite_protocol::packets::{LOGIN_SUCCESS_ID, NextState};
+use ferrite_protocol::play::{
+    JOIN_GAME_ID, MAP_CHUNK_BULK_ID, PLAYER_POSITION_AND_LOOK_ID, SPAWN_POSITION_ID,
+};
+use flate2::Compression;
+use flate2::read::ZlibDecoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
+
+const VIEW: i32 = 3;
+/// Stored but TerrainPopulated = 0: vanilla does not send it.
+const NOT_POPULATED: (i32, i32) = (2, 2);
+/// Not stored at all.
+const MISSING: (i32, i32) = (-3, -3);
+
+/// Superflat column: bedrock, two dirt, grass; sky light 15 from y = 4 up.
+fn flat_section() -> Value {
+    let mut blocks = vec![0i8; 4096];
+    blocks[..256].fill(7);
+    blocks[256..768].fill(3);
+    blocks[768..1024].fill(2);
+    section(blocks)
+}
+
+/// Random block IDs: columns that zlib cannot shrink, to fill socket buffers.
+fn noisy_section(seed: u64) -> Value {
+    let mut state = seed | 1;
+    let blocks = (0..4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as i8
+        })
+        .collect();
+    section(blocks)
+}
+
+fn section(blocks: Vec<i8>) -> Value {
+    let mut sky = vec![0i8; 2048];
+    sky[512..].fill(-1); // 0xff: two nibbles of 15
+    Value::Compound(HashMap::from([
+        ("Y".into(), Value::Byte(0)),
+        ("Blocks".into(), Value::ByteArray(ByteArray::new(blocks))),
+        (
+            "Data".into(),
+            Value::ByteArray(ByteArray::new(vec![0; 2048])),
+        ),
+        (
+            "BlockLight".into(),
+            Value::ByteArray(ByteArray::new(vec![0; 2048])),
+        ),
+        ("SkyLight".into(), Value::ByteArray(ByteArray::new(sky))),
+    ]))
+}
+
+/// The same column in the protocol-5 network layout, built independently of
+/// the server: blocks, metadata, block light, sky light, biomes.
+fn expected_flat_column() -> Vec<u8> {
+    let mut data = vec![0u8; 4096];
+    data[..256].fill(7);
+    data[256..768].fill(3);
+    data[768..1024].fill(2);
+    data.extend([0u8; 2048]); // metadata
+    data.extend([0u8; 2048]); // block light
+    let mut sky = [0u8; 2048];
+    sky[512..].fill(0xff);
+    data.extend(sky);
+    data.extend([1u8; 256]); // plains
+    data
+}
+
+fn chunk_nbt(x: i32, z: i32, populated: bool, noisy: bool) -> Vec<u8> {
+    let section = if noisy {
+        noisy_section(((x as u64) << 32) ^ z as u64 ^ 0x9e37_79b9)
+    } else {
+        flat_section()
+    };
+    let flag = |on: bool| Value::Byte(i8::from(on));
+    fastnbt::to_bytes(&HashMap::from([(
+        "Level",
+        Value::Compound(HashMap::from([
+            ("xPos".into(), Value::Int(x)),
+            ("zPos".into(), Value::Int(z)),
+            ("TerrainPopulated".into(), flag(populated)),
+            ("LightPopulated".into(), flag(true)),
+            ("Sections".into(), Value::List(vec![section])),
+            (
+                "Biomes".into(),
+                Value::ByteArray(ByteArray::new(vec![1; 256])),
+            ),
+        ])),
+    )]))
+    .unwrap()
+}
+
+/// Writes level.dat and Anvil regions for chunks -4..=4 around (0, 0).
+fn write_world(dir: &Path) {
+    write_world_with(dir, 4, false);
+}
+
+/// Writes level.dat and Anvil regions for chunks -radius..=radius.
+fn write_world_with(dir: &Path, radius: i32, noisy: bool) {
+    let level = fastnbt::to_bytes(&HashMap::from([(
+        "Data",
+        Value::Compound(HashMap::from([
+            ("version".into(), Value::Int(19133)),
+            ("SpawnX".into(), Value::Int(0)),
+            ("SpawnY".into(), Value::Int(4)),
+            ("SpawnZ".into(), Value::Int(0)),
+            // Adventure: vanilla adds no random offset, so the test is exact.
+            ("GameType".into(), Value::Int(2)),
+            ("generatorName".into(), Value::String("flat".into())),
+            ("hardcore".into(), Value::Byte(0)),
+        ])),
+    )]))
+    .unwrap();
+    fs::create_dir_all(dir.join("region")).unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&level).unwrap();
+    fs::write(dir.join("level.dat"), gzip.finish().unwrap()).unwrap();
+
+    // Region coordinates → (chunk x, chunk z, zlib-compressed NBT).
+    type Regions = HashMap<(i32, i32), Vec<(i32, i32, Vec<u8>)>>;
+    let mut regions = Regions::new();
+    for x in -radius..=radius {
+        for z in -radius..=radius {
+            if (x, z) == MISSING {
+                continue;
+            }
+            let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+            zlib.write_all(&chunk_nbt(x, z, (x, z) != NOT_POPULATED, noisy))
+                .unwrap();
+            regions
+                .entry((x.div_euclid(32), z.div_euclid(32)))
+                .or_default()
+                .push((x, z, zlib.finish().unwrap()));
+        }
+    }
+    for ((rx, rz), chunks) in regions {
+        let mut file = vec![0u8; 8192];
+        for (x, z, body) in chunks {
+            let start = file.len() / 4096;
+            file.extend(((body.len() + 1) as u32).to_be_bytes());
+            file.push(2);
+            file.extend(&body);
+            file.resize(file.len().div_ceil(4096) * 4096, 0);
+            let sectors = file.len() / 4096 - start;
+            let slot = (x.rem_euclid(32) + z.rem_euclid(32) * 32) as usize * 4;
+            file[slot..slot + 4].copy_from_slice(&((start << 8 | sectors) as u32).to_be_bytes());
+        }
+        fs::write(dir.join("region").join(format!("r.{rx}.{rz}.mca")), file).unwrap();
+    }
+}
+
+struct Joined {
+    join_game: Vec<u8>,
+    spawn_position: Vec<u8>,
+    position: Vec<u8>,
+    /// Column coordinates per bulk, in arrival order.
+    bulks: Vec<Vec<(i32, i32)>>,
+    columns: HashMap<(i32, i32), Vec<u8>>,
+}
+
+fn join(server: &Server, name: &str, expected_columns: usize) -> Joined {
+    let mut stream = server.connect();
+    stream
+        .write_all(&[handshake(5, NextState::Login), login_start(name)].concat())
+        .unwrap();
+    let mut session = PlayReader::new(stream);
+    assert_eq!(session.next().unwrap().id, LOGIN_SUCCESS_ID);
+    let join_game = session.until(JOIN_GAME_ID).payload;
+    let spawn_position = session.until(SPAWN_POSITION_ID).payload;
+    let position = session.until(PLAYER_POSITION_AND_LOOK_ID).payload;
+    let mut bulks = Vec::new();
+    let mut columns = HashMap::new();
+    while columns.len() < expected_columns {
+        let bulk = session.until(MAP_CHUNK_BULK_ID);
+        let mut reader = &bulk.payload[..];
+        let count = i16::from_be_bytes([reader[0], reader[1]]) as usize;
+        let length = i32::from_be_bytes(reader[2..6].try_into().unwrap()) as usize;
+        assert_eq!(reader[6], 1, "Overworld bulk carries sky light");
+        let mut inflated = Vec::new();
+        std::io::Read::read_to_end(&mut ZlibDecoder::new(&reader[7..7 + length]), &mut inflated)
+            .unwrap();
+        reader = &reader[7 + length..];
+        assert_eq!(reader.len(), count * 12);
+        let mut offset = 0;
+        let mut coords = Vec::new();
+        for meta in reader.chunks(12) {
+            let x = i32::from_be_bytes(meta[0..4].try_into().unwrap());
+            let z = i32::from_be_bytes(meta[4..8].try_into().unwrap());
+            let primary = u16::from_be_bytes([meta[8], meta[9]]);
+            let add = u16::from_be_bytes([meta[10], meta[11]]);
+            assert_eq!((primary, add), (1, 0), "one section, no Add");
+            let size = 4096 + 3 * 2048 + 256;
+            columns.insert((x, z), inflated[offset..offset + size].to_vec());
+            coords.push((x, z));
+            offset += size;
+        }
+        assert_eq!(offset, inflated.len());
+        bulks.push(coords);
+    }
+    Joined {
+        join_game,
+        spawn_position,
+        position,
+        bulks,
+        columns,
+    }
+}
+
+#[test]
+fn client_gets_level_settings_spawn_and_view_square() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let server = Server::start_in(dir, &["--view-distance", "3"]);
+    let expected: HashSet<(i32, i32)> = (-VIEW..=VIEW)
+        .flat_map(|x| (-VIEW..=VIEW).map(move |z| (x, z)))
+        .filter(|chunk| *chunk != NOT_POPULATED && *chunk != MISSING)
+        .collect();
+    let joined = join(&server, "Alex", expected.len());
+
+    // Join Game: entity 0, survival (server default), Overworld, level type from level.dat.
+    // Entity ID (Int) and game mode, then dimension, difficulty, max players.
+    assert_eq!(&joined.join_game[..5], &[0, 0, 0, 0, 0]);
+    assert_eq!(joined.join_game[5..8], [0, 1, 20]);
+    let mut reader = PayloadReader::new(&joined.join_game[8..]);
+    assert_eq!(reader.string(16).unwrap(), "flat");
+    // Spawn Position is the world spawn from level.dat.
+    assert_eq!(joined.spawn_position, [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+    // Adventure world: no offset; feet on top of the grass at y = 4.
+    let x = f64::from_be_bytes(joined.position[0..8].try_into().unwrap());
+    let y = f64::from_be_bytes(joined.position[8..16].try_into().unwrap());
+    let z = f64::from_be_bytes(joined.position[16..24].try_into().unwrap());
+    assert_eq!((x, y, z), (0.5, 5.620000004768372, 0.5));
+
+    // Exactly the view square minus the unpopulated and missing chunks.
+    let received: HashSet<_> = joined.columns.keys().copied().collect();
+    assert_eq!(received, expected);
+    assert!(joined.bulks.iter().all(|bulk| bulk.len() <= 5));
+    // Byte layout of every column equals the independently built one.
+    let flat = expected_flat_column();
+    assert!(joined.columns.values().all(|column| *column == flat));
+
+    // Cold cache: everything but the spawn chunk read from disk.
+    let line = server.expect_log("Sent 47 chunks to Alex");
+    assert!(line.contains("1 from cache, 48 from disk"), "{line}");
+    assert!(
+        line.contains("skipped 1 not populated, 1 missing"),
+        "{line}"
+    );
+
+    // Warm cache: a second player gets the same chunks from memory.
+    let again = join(&server, "Steve", expected.len());
+    assert_eq!(
+        again.columns.keys().copied().collect::<HashSet<_>>(),
+        expected
+    );
+    let line = server.expect_log("Sent 47 chunks to Steve");
+    assert!(line.contains("49 from cache, 0 from disk"), "{line}");
+}
+
+#[test]
+fn duplicate_login_kicks_a_session_that_stopped_reading() {
+    const VIEW: i32 = 10;
+    let dir = temp_world_dir();
+    write_world_with(&dir, VIEW, true);
+    let server = Server::start_in(dir, &["--view-distance", "10"]);
+
+    // The first Alex logs in and stops reading. Incompressible columns fill
+    // the socket buffers, the session blocks on a write and the world thread
+    // fills its chunk queue.
+    let mut stalled = server.connect();
+    stalled
+        .write_all(&[handshake(5, NextState::Login), login_start("Alex")].concat())
+        .unwrap();
+    server.expect_log("Alex[/");
+    std::thread::sleep(Duration::from_secs(3));
+
+    // The same name logs in again and gets the whole view square.
+    let expected = (2 * VIEW + 1).pow(2) as usize - 2; // not populated, missing
+    let again = join(&server, "Alex", expected);
+    assert_eq!(again.columns.len(), expected);
+    server.expect_log("Alex left the game");
+
+    // The server closed the stalled connection: reading it reaches the end
+    // instead of waiting for more data.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buffer = [0u8; 65536];
+    loop {
+        assert!(Instant::now() < deadline, "stalled session still open");
+        match std::io::Read::read(&mut stalled, &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => break,
+            Err(error) => panic!("stalled session still open: {error}"),
+        }
+    }
+}

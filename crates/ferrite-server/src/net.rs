@@ -30,10 +30,23 @@ pub struct ServerInfo {
     pub motd: String,
 }
 
+/// What Join Game and Spawn Position tell a player about the world.
+#[derive(Debug, Clone)]
+pub struct WorldSettings {
+    /// Server-wide game mode (vanilla dedicated: `gamemode` in server.properties).
+    pub game_mode: ferrite_protocol::play::GameMode,
+    /// 0 peaceful … 3 hard (vanilla dedicated: `difficulty` in server.properties).
+    pub difficulty: u8,
+    pub level: ferrite_server::world::LevelInfo,
+}
+
 /// State shared by all connection tasks.
 pub struct Shared {
     pub info: ServerInfo,
     pub players: Players,
+    pub world_settings: WorldSettings,
+    /// Requests to the world thread (placement and chunks).
+    pub world: crate::game::WorldSender,
     /// Becomes `true` when the server stops.
     pub shutdown: watch::Receiver<bool>,
 }

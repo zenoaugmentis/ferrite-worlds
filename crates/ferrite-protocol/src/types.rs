@@ -150,6 +150,17 @@ impl PayloadWriter {
         self
     }
 
+    pub fn short(mut self, value: i16) -> Self {
+        self.bytes.extend_from_slice(&value.to_be_bytes());
+        self
+    }
+
+    /// Raw bytes with no length prefix.
+    pub fn bytes(mut self, value: &[u8]) -> Self {
+        self.bytes.extend_from_slice(value);
+        self
+    }
+
     pub fn unsigned_byte(mut self, value: u8) -> Self {
         self.bytes.push(value);
         self

@@ -9,7 +9,46 @@ pub const KEEP_ALIVE_ID: i32 = 0x00;
 pub const JOIN_GAME_ID: i32 = 0x01;
 pub const SPAWN_POSITION_ID: i32 = 0x05;
 pub const PLAYER_POSITION_AND_LOOK_ID: i32 = 0x08;
+pub const MAP_CHUNK_BULK_ID: i32 = 0x26;
 pub const DISCONNECT_ID: i32 = 0x40;
+
+/// Vanilla 1.7.10 puts at most 5 columns in one Map Chunk Bulk and sends one
+/// such packet per player per tick.
+pub const MAX_BULK_COLUMNS: usize = 5;
+
+/// Placement of one column inside a Map Chunk Bulk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkColumn {
+    pub x: i32,
+    pub z: i32,
+    pub primary_bitmap: u16,
+    pub add_bitmap: u16,
+}
+
+/// S→C `0x26` Map Chunk Bulk: `Short` column count, `Int` compressed length,
+/// `Bool` sky light, the zlib stream of all columns (ground-up, in the same
+/// order), then per column `Int x, Int z, UShort primary, UShort add` (S07).
+pub fn encode_map_chunk_bulk(
+    sky_light: bool,
+    compressed: &[u8],
+    columns: &[BulkColumn],
+) -> Vec<u8> {
+    let count = i16::try_from(columns.len()).expect("too many columns in one bulk");
+    let length = i32::try_from(compressed.len()).expect("bulk data longer than i32::MAX");
+    let mut payload = PayloadWriter::new()
+        .short(count)
+        .int(length)
+        .boolean(sky_light)
+        .bytes(compressed);
+    for column in columns {
+        payload = payload
+            .int(column.x)
+            .int(column.z)
+            .unsigned_short(column.primary_bitmap)
+            .unsigned_short(column.add_bitmap);
+    }
+    encode_frame(MAP_CHUNK_BULK_ID, &payload.into_bytes())
+}
 
 /// Vanilla's limit for one frame: the largest 3-byte VarInt.
 pub const MAX_PLAY_FRAME: usize = 2_097_151;
@@ -177,6 +216,45 @@ mod tests {
         assert_eq!(body_len(&frame), 34);
         let y = f64::from_be_bytes(frame[10..18].try_into().unwrap());
         assert_eq!(y, 5.620000004768372);
+    }
+
+    #[test]
+    fn map_chunk_bulk_layout_matches_s07() {
+        let columns = [
+            BulkColumn {
+                x: 37,
+                z: 96,
+                primary_bitmap: 1,
+                add_bitmap: 0,
+            },
+            BulkColumn {
+                x: -1,
+                z: -2,
+                primary_bitmap: 0x8001,
+                add_bitmap: 0x8000,
+            },
+        ];
+        let frame = encode_map_chunk_bulk(true, &[0xaa; 3], &columns);
+        let mut decoder = FrameDecoder::new(MAX_PLAY_FRAME);
+        decoder.feed(&frame);
+        let decoded = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(decoded.id, MAP_CHUNK_BULK_ID);
+        // S07: 1 ID + 7 header + compressed + 12 per column.
+        assert_eq!(decoded.payload.len() + 1, 1 + 7 + 3 + 2 * 12);
+        assert_eq!(
+            &decoded.payload[..10],
+            &[0, 2, 0, 0, 0, 3, 1, 0xaa, 0xaa, 0xaa]
+        );
+        assert_eq!(
+            &decoded.payload[10..22],
+            &[0, 0, 0, 37, 0, 0, 0, 96, 0, 1, 0, 0]
+        );
+        assert_eq!(
+            &decoded.payload[22..],
+            &[
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x80, 0x01, 0x80, 0x00
+            ]
+        );
     }
 
     #[test]

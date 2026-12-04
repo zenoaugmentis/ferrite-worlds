@@ -1,3 +1,4 @@
+mod game;
 mod net;
 mod players;
 
@@ -12,14 +13,16 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use fastnbt::Value;
-use ferrite_server::world::loading::{ChunkKey, ChunkLoader};
+use ferrite_protocol::play::GameMode;
+use ferrite_server::world::WorldReader;
+use ferrite_server::world::loading::ChunkLoader;
+use ferrite_server::world::spawn::{DEFAULT_SPAWN_PROTECTION, MAX_SPAWN_PROTECTION};
 use ferrite_server::world::tick::run_ticks;
-use ferrite_server::world::{Dimension, WorldReader};
 use tokio::sync::watch;
 
 const USAGE: &str = "Usage: ferrite-server --world-dir <path> [--bind <ip>] [--port <port>] \
-                     [--motd <text>] [--max-players <n>]";
+                     [--motd <text>] [--max-players <n>] [--gamemode <0-2>] \
+                     [--difficulty <0-3>] [--view-distance <3-15>] [--spawn-protection <n>]";
 
 /// On `stop`, how long players get to receive "Server closed".
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -29,6 +32,10 @@ struct Options {
     address: SocketAddr,
     info: net::ServerInfo,
     max_players: u32,
+    game_mode: GameMode,
+    difficulty: u8,
+    view_distance: i32,
+    spawn_protection: i32,
 }
 
 fn main() -> ExitCode {
@@ -56,6 +63,11 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
         motd: "A Minecraft Server".into(),
     };
     let mut max_players = 20;
+    // Defaults of vanilla 1.7.10 server.properties.
+    let mut game_mode = GameMode::Survival;
+    let mut difficulty = 1;
+    let mut view_distance = 10;
+    let mut spawn_protection = DEFAULT_SPAWN_PROTECTION;
 
     while let Some(flag) = args.next() {
         let flag = flag
@@ -79,6 +91,38 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
             "--max-players" => {
                 max_players = text.parse().map_err(|_| "--max-players needs a number")?
             }
+            "--gamemode" => {
+                game_mode = match text.as_str() {
+                    "0" | "survival" => GameMode::Survival,
+                    "1" | "creative" => GameMode::Creative,
+                    "2" | "adventure" => GameMode::Adventure,
+                    _ => return Err("--gamemode needs 0-2 or survival, creative, adventure".into()),
+                }
+            }
+            "--difficulty" => {
+                difficulty = text
+                    .parse()
+                    .ok()
+                    .filter(|value| *value <= 3)
+                    .ok_or("--difficulty needs a number 0-3")?
+            }
+            // Vanilla clamps view-distance from server.properties to 3..=15.
+            "--view-distance" => {
+                view_distance = text
+                    .parse::<i32>()
+                    .map_err(|_| "--view-distance needs a number")?
+                    .clamp(3, 15)
+            }
+            // Zero or negative turns protection off, as in vanilla.
+            "--spawn-protection" => {
+                spawn_protection = text
+                    .parse()
+                    .ok()
+                    .filter(|value| *value <= MAX_SPAWN_PROTECTION)
+                    .ok_or(format!(
+                        "--spawn-protection needs a number up to {MAX_SPAWN_PROTECTION}"
+                    ))?
+            }
             _ => return Err(format!("unexpected argument {flag}")),
         }
     }
@@ -89,21 +133,40 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
         address: SocketAddr::new(ip, port),
         info,
         max_players,
+        game_mode,
+        difficulty,
+        view_distance,
+        spawn_protection,
     })
 }
 
 fn run(options: Options) -> io::Result<()> {
     const CHUNK_LOAD_CAPACITY: usize = 32;
-    const CHUNK_PUBLISH_BUDGET: usize = 8;
+    // Publishing a finished read is cheap; drain what the reader produced.
+    const CHUNK_PUBLISH_BUDGET: usize = CHUNK_LOAD_CAPACITY;
 
     fs::create_dir_all(&options.world_dir)?;
     let world = WorldReader::open(options.world_dir)?;
-    let spawn_chunk = spawn_chunk_key(&world);
+    let level = world.level_info();
     let world_path = world.path().to_owned();
     let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY)?;
-    if let Some(key) = spawn_chunk {
-        chunks.request(key)?;
-    }
+    // D07: start reading the spawn chunk before anyone joins.
+    let (spawn_x, _, spawn_z) = level.spawn;
+    chunks.request(ferrite_server::world::loading::ChunkKey {
+        dimension: ferrite_server::world::Dimension::Overworld,
+        x: spawn_x.div_euclid(16),
+        z: spawn_z.div_euclid(16),
+    })?;
+    let (world_tx, world_rx) = mpsc::channel();
+    let mut game = game::Game::new(
+        chunks,
+        level.clone(),
+        game::GameOptions {
+            view_distance: options.view_distance,
+            spawn_protection: options.spawn_protection,
+        },
+        world_rx,
+    );
 
     // Tokio runs the network while the main thread runs world ticks.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -115,6 +178,12 @@ fn run(options: Options) -> io::Result<()> {
     let shared = Arc::new(net::Shared {
         info: options.info,
         players: players::Players::new(options.max_players),
+        world_settings: net::WorldSettings {
+            game_mode: options.game_mode,
+            difficulty: options.difficulty,
+            level,
+        },
+        world: world_tx,
         shutdown,
     });
 
@@ -131,7 +200,7 @@ fn run(options: Options) -> io::Result<()> {
             let _ = shutdown_tx.send(read_until_stop());
         })?;
 
-    let tick_result = run_ticks(shutdown_rx, || chunks.publish_ready(CHUNK_PUBLISH_BUDGET));
+    let tick_result = run_ticks(shutdown_rx, || game.tick(CHUNK_PUBLISH_BUDGET));
 
     // Vanilla tells every player "Server closed" before it exits.
     let _ = stop.send(true);
@@ -158,17 +227,35 @@ fn read_until_stop() -> io::Result<()> {
     Ok(())
 }
 
-fn spawn_chunk_key(world: &WorldReader) -> Option<ChunkKey> {
-    let Value::Compound(data) = world.level_data()?.get("Data")? else {
-        return None;
-    };
-    let (Value::Int(x), Value::Int(z)) = (data.get("SpawnX")?, data.get("SpawnZ")?) else {
-        return None;
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    Some(ChunkKey {
-        dimension: Dimension::Overworld,
-        x: x.div_euclid(16),
-        z: z.div_euclid(16),
-    })
+    fn parse(extra: &[&str]) -> Result<Options, String> {
+        let args = ["--world-dir", "w"].iter().chain(extra);
+        parse_args(args.map(OsString::from))
+    }
+
+    #[test]
+    fn spawn_protection_is_bounded() {
+        assert_eq!(parse(&[]).unwrap().spawn_protection, 16);
+        let edge = MAX_SPAWN_PROTECTION.to_string();
+        assert_eq!(
+            parse(&["--spawn-protection", &edge])
+                .unwrap()
+                .spawn_protection,
+            MAX_SPAWN_PROTECTION
+        );
+        // Negative turns protection off in vanilla and is accepted.
+        assert_eq!(
+            parse(&["--spawn-protection", "-1"])
+                .unwrap()
+                .spawn_protection,
+            -1
+        );
+        for bad in ["30000001", "2147483647", "2147483648", "x"] {
+            let error = parse(&["--spawn-protection", bad]).err().unwrap();
+            assert!(error.contains("--spawn-protection"), "{bad}: {error}");
+        }
+    }
 }
