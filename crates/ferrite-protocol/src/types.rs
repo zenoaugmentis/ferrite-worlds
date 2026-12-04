@@ -80,6 +80,23 @@ impl<'a> PayloadReader<'a> {
         }
     }
 
+    pub fn unsigned_byte(&mut self) -> Result<u8, DecodeError> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn byte(&mut self) -> Result<i8, DecodeError> {
+        Ok(self.take(1)?[0] as i8)
+    }
+
+    pub fn short(&mut self) -> Result<i16, DecodeError> {
+        let bytes = self.take(2)?;
+        Ok(i16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    pub fn bytes(&mut self, count: usize) -> Result<&'a [u8], DecodeError> {
+        self.take(count)
+    }
+
     pub fn unsigned_short(&mut self) -> Result<u16, DecodeError> {
         let bytes = self.take(2)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))

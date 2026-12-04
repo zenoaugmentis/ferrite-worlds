@@ -22,6 +22,8 @@ pub enum Outgoing {
     },
     /// Unload these columns on the client (D09).
     Unload(Vec<UnloadColumn>),
+    /// Encoded packets to write as they are: block changes, effects (D10).
+    Frames(Vec<u8>),
 }
 
 /// A column that left the player's view, with the biomes vanilla repeats

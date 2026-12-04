@@ -107,6 +107,13 @@ impl Server {
         stdin.flush().unwrap();
     }
 
+    /// Like [`Server::stop`], but keeps the world directory for a restart.
+    pub fn stop_keeping_world(mut self) -> (Vec<String>, std::path::PathBuf) {
+        let world = std::mem::take(&mut self.world_dir);
+        let log = self.stop();
+        (log, world)
+    }
+
     /// Sends `stop` and returns the remaining log once the server exited.
     pub fn stop(mut self) -> Vec<String> {
         self.child

@@ -1,6 +1,9 @@
+pub mod blocks;
 pub mod collision;
+pub mod interact;
 pub mod loading;
 pub mod movement;
+pub mod player_data;
 mod region;
 pub mod spawn;
 pub mod tick;
@@ -131,6 +134,34 @@ impl WorldReader {
         };
         read().map_err(|error| with_path(&path, error))
     }
+
+    /// Writes one chunk into its region file (D10), creating the file and
+    /// its directory when needed.
+    pub fn write_chunk(
+        &self,
+        dimension: Dimension,
+        x: i32,
+        z: i32,
+        chunk: &Chunk,
+    ) -> io::Result<()> {
+        let dir = self.path.join(dimension.region_dir());
+        let path = dir.join(region::filename(x, z));
+        let write = || {
+            let nbt = chunk.encode()?;
+            std::fs::create_dir_all(&dir)?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as u32);
+            region::write_chunk(file, x, z, &nbt, now)
+        };
+        write().map_err(|error| with_path(&path, error))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,12 +173,17 @@ pub struct BlockSample {
     pub sky_light: u8,
 }
 
+#[derive(Clone)]
 pub struct Chunk {
     sections: [Option<Section>; 16],
     biomes: Option<[u8; 256]>,
     dimension: Dimension,
     terrain_populated: bool,
     light_populated: bool,
+    /// Every other tag of `Level` (entities, tile entities, HeightMap,
+    /// tags of mods…) and of the root, written back unchanged (D10).
+    level_rest: Compound,
+    root_rest: Compound,
 }
 
 /// One chunk column in the network layout of protocol 5 (ground-up).
@@ -200,7 +236,127 @@ impl Chunk {
             dimension,
             terrain_populated: flag("TerrainPopulated"),
             light_populated: flag("LightPopulated"),
+            level_rest: level,
+            root_rest: root,
         })
+    }
+
+    /// The chunk as uncompressed NBT for its region file: the tags read
+    /// from disk, with the sections and HeightMap as they are now.
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut level = self.level_rest.clone();
+        let sections = self
+            .sections
+            .iter()
+            .enumerate()
+            .filter_map(|(y, section)| section.as_ref().map(|section| section.encode(y)))
+            .collect();
+        level.insert("Sections".into(), Value::List(sections));
+        if let Some(biomes) = &self.biomes {
+            level.insert("Biomes".into(), byte_value(biomes));
+        }
+        let mut root = self.root_rest.clone();
+        root.insert("Level".into(), Value::Compound(level));
+        fastnbt::to_bytes(&root).map_err(|error| invalid_data(error.to_string()))
+    }
+
+    /// Sets a block (local coordinates), as vanilla's `Chunk.func_150807_a`
+    /// stores it: a missing section is created (lit by the sky in the
+    /// Overworld), IDs above 255 get an Add array. Light and the height
+    /// map are the caller's (see [`Chunk::set_light`], [`Chunk::update_height`]).
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> Option<()> {
+        let column = column_index(x, z)?;
+        if !(0..256).contains(&y) || id > 4095 || meta > 15 {
+            return None;
+        }
+        let has_sky = self.dimension.has_sky();
+        let section = self.sections[(y / 16) as usize].get_or_insert_with(|| Section {
+            blocks: Box::new([0; 4096]),
+            add: None,
+            data: Box::new([0; 2048]),
+            block_light: Box::new([0; 2048]),
+            sky_light: has_sky.then(|| Box::new([0xff; 2048])),
+            rest: Compound::new(),
+        });
+        let index = (y as usize % 16) * 256 + column;
+        section.blocks[index] = (id & 0xff) as u8;
+        let high = (id >> 8) as u8;
+        if high != 0 || section.add.is_some() {
+            set_nibble(
+                section.add.get_or_insert_with(|| Box::new([0; 2048])),
+                index,
+                high,
+            );
+        }
+        set_nibble(&mut section.data, index, meta);
+        Some(())
+    }
+
+    /// Sets the stored light of a block (local coordinates). Sky light is
+    /// ignored where the dimension has none; a missing section is skipped.
+    pub fn set_light(&mut self, x: i32, y: i32, z: i32, sky: u8, block: u8) {
+        let (Some(column), true) = (column_index(x, z), (0..256).contains(&y)) else {
+            return;
+        };
+        let Some(section) = &mut self.sections[(y / 16) as usize] else {
+            return;
+        };
+        let index = (y as usize % 16) * 256 + column;
+        set_nibble(&mut section.block_light, index, block.min(15));
+        if let Some(sky_light) = &mut section.sky_light {
+            set_nibble(sky_light, index, sky.min(15));
+        }
+    }
+
+    /// The stored HeightMap value of a column, if the chunk has one.
+    pub fn height(&self, x: i32, z: i32) -> Option<i32> {
+        let column = column_index(x, z)?;
+        match self.level_rest.get("HeightMap") {
+            Some(Value::IntArray(heights)) if heights.len() == 256 => Some(heights[column]),
+            _ => None,
+        }
+    }
+
+    /// Recomputes the HeightMap of one column as vanilla defines it: the Y
+    /// above the highest block whose light opacity is not 0. Returns the
+    /// old and the new value; the old one is recomputed when the chunk
+    /// stores none.
+    pub fn update_height(
+        &mut self,
+        x: i32,
+        z: i32,
+        opacity: impl Fn(u16) -> u8,
+    ) -> Option<(i32, i32)> {
+        let column = column_index(x, z)?;
+        let top = self.top_section().map_or(0, |y| y as i32 * 16 + 16);
+        let new = (0..top)
+            .rev()
+            .find(|&y| {
+                self.block(x, y, z)
+                    .is_some_and(|block| opacity(block.id) != 0)
+            })
+            .map_or(0, |y| y + 1);
+        if !matches!(self.level_rest.get("HeightMap"), Some(Value::IntArray(h)) if h.len() == 256) {
+            let heights: Vec<i32> = (0..256)
+                .map(|i| {
+                    let (cx, cz) = (i % 16, i / 16);
+                    (0..top)
+                        .rev()
+                        .find(|&y| self.block(cx, y, cz).is_some_and(|b| opacity(b.id) != 0))
+                        .map_or(0, |y| y + 1)
+                })
+                .collect();
+            self.level_rest.insert(
+                "HeightMap".into(),
+                Value::IntArray(fastnbt::IntArray::new(heights)),
+            );
+        }
+        let Some(Value::IntArray(heights)) = self.level_rest.get_mut("HeightMap") else {
+            unreachable!("inserted above");
+        };
+        let old = heights[column];
+        heights[column] = new;
+        Some((old, new))
     }
 
     /// Vanilla 1.7.10 sends a chunk to a player only once it is populated and
@@ -309,12 +465,15 @@ impl Chunk {
     }
 }
 
+#[derive(Clone)]
 struct Section {
     blocks: Box<[u8; 4096]>,
     add: Option<Box<[u8; 2048]>>,
     data: Box<[u8; 2048]>,
     block_light: Box<[u8; 2048]>,
     sky_light: Option<Box<[u8; 2048]>>,
+    /// Tags of the section this server does not use, kept for saving.
+    rest: Compound,
 }
 
 impl Section {
@@ -338,7 +497,23 @@ impl Section {
             data: Box::new(required_bytes(data, "Data")?),
             block_light: Box::new(required_bytes(data, "BlockLight")?),
             sky_light,
+            rest: std::mem::take(data),
         })
+    }
+
+    fn encode(&self, y: usize) -> Value {
+        let mut data = self.rest.clone();
+        data.insert("Y".into(), Value::Byte(y as i8));
+        data.insert("Blocks".into(), byte_value(&self.blocks[..]));
+        if let Some(add) = &self.add {
+            data.insert("Add".into(), byte_value(&add[..]));
+        }
+        data.insert("Data".into(), byte_value(&self.data[..]));
+        data.insert("BlockLight".into(), byte_value(&self.block_light[..]));
+        if let Some(sky_light) = &self.sky_light {
+            data.insert("SkyLight".into(), byte_value(&sky_light[..]));
+        }
+        Value::Compound(data)
     }
 }
 
@@ -373,6 +548,18 @@ fn byte_array<const N: usize>(tag: Option<Value>, name: &str) -> io::Result<Opti
 
 fn column_index(x: i32, z: i32) -> Option<usize> {
     ((0..16).contains(&x) && (0..16).contains(&z)).then(|| (z * 16 + x) as usize)
+}
+
+fn byte_value(bytes: &[u8]) -> Value {
+    Value::ByteArray(fastnbt::ByteArray::new(
+        bytes.iter().map(|&b| b as i8).collect(),
+    ))
+}
+
+fn set_nibble(bytes: &mut [u8; 2048], index: usize, value: u8) {
+    let shift = 4 * (index % 2);
+    let byte = &mut bytes[index / 2];
+    *byte = (*byte & !(0x0f << shift)) | ((value & 15) << shift);
 }
 
 fn nibble(bytes: Option<&[u8; 2048]>, index: usize) -> u8 {

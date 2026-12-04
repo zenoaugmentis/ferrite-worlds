@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrite_protocol::FrameDecoder;
+use ferrite_protocol::interact;
 use ferrite_protocol::play::{
     self, BulkColumn, Dimension, JoinGame, KEEP_ALIVE_ID, MAX_PLAY_FRAME,
 };
@@ -20,7 +21,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, interval_at, sleep_until, timeout};
 
 use super::{READ_TIMEOUT, Shared, close, invalid};
-use crate::game::WorldRequest;
+use crate::game::{Action, WorldRequest};
 use crate::players::{ChunkColumn, Joined, Outgoing, UnloadColumn};
 
 /// Vanilla 1.7.10 sends Keep Alive about every 2 s (D05 capture: 2.05 s).
@@ -114,6 +115,7 @@ impl Session {
         let _ = shared.world.send(WorldRequest::Join {
             session: self.joined.session,
             name: self.name.clone(),
+            uuid: self.joined.uuid.clone(),
             outbox: self.joined.sender.clone(),
             position: self.joined.position_sender.clone(),
             kick: std::sync::Arc::clone(&self.joined.kick),
@@ -149,6 +151,12 @@ impl Session {
                                 session: self.joined.session,
                                 movement,
                             });
+                        } else if let Some(action) = decode_action(frame.id, &frame.payload) {
+                            let action = action.map_err(invalid)?;
+                            let _ = shared.world.send(WorldRequest::Act {
+                                session: self.joined.session,
+                                action,
+                            });
                         }
                     }
                 }
@@ -174,6 +182,7 @@ impl Session {
                     }
                 }
                 message = self.joined.outbox.recv() => match message {
+                    Some(Outgoing::Frames(frames)) => self.write(&frames).await?,
                     Some(Outgoing::Unload(columns)) => {
                         let frames = tokio::task::spawn_blocking(move || encode_unloads(&columns))
                             .await
@@ -202,6 +211,19 @@ impl Session {
             }
         }
     }
+}
+
+/// The block packets the world thread handles (D10); `None` for others.
+fn decode_action(id: i32, payload: &[u8]) -> Option<Result<Action, ferrite_protocol::DecodeError>> {
+    Some(match id {
+        interact::PLAYER_DIGGING_ID => interact::decode_digging(payload).map(Action::Dig),
+        interact::BLOCK_PLACEMENT_ID => interact::decode_placement(payload).map(Action::Place),
+        interact::HELD_ITEM_CHANGE_ID => interact::decode_held_item(payload).map(Action::HeldItem),
+        interact::ENTITY_ACTION_ID => interact::decode_entity_action(payload).map(Action::Entity),
+        interact::CREATIVE_INVENTORY_ACTION_ID => interact::decode_creative_action(payload)
+            .map(|(slot, stack)| Action::Creative { slot, stack }),
+        _ => return None,
+    })
 }
 
 /// Waits until the session is kicked and returns the reason.

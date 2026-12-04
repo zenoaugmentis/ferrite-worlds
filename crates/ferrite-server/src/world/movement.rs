@@ -140,6 +140,16 @@ impl Mover {
         self.fall_distance
     }
 
+    pub fn on_ground(&self) -> bool {
+        self.on_ground
+    }
+
+    /// Takes the ground state and fall distance a player file stored (D10).
+    pub fn restore(&mut self, on_ground: bool, fall_distance: f32) {
+        self.on_ground = on_ground;
+        self.fall_distance = fall_distance;
+    }
+
     /// `setPlayerLocation`: move the player; the client must confirm.
     pub fn teleport(&mut self, x: f64, y: f64, z: f64) {
         self.x = x;
@@ -180,11 +190,14 @@ impl Mover {
                     .is_none_or(|(x, y, _, z)| (x, y, z) == (self.x, self.y, self.z));
                 if standing {
                     // Standing still (the client confirms its spawn before
-                    // its chunk arrives) needs no blocks; nothing changes.
+                    // its chunk arrives) needs no blocks; only the look and
+                    // the ground flag change, as vanilla takes both from
+                    // every packet (D10: the flag sets the dig speed).
                     if let Some((yaw, pitch)) = packet.look {
                         self.yaw = yaw;
                         self.pitch = pitch;
                     }
+                    self.on_ground = packet.on_ground;
                     return Outcome::Accepted { fall: None };
                 }
                 self.awaiting = true;
@@ -581,6 +594,8 @@ mod tests {
             Outcome::Accepted { fall: None }
         );
         assert!(!mover.awaiting_confirmation());
+        // The ground flag is taken even so (D10: digging speed uses it).
+        assert!(mover.on_ground());
     }
 
     #[test]
