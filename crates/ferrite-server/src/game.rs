@@ -581,6 +581,13 @@ impl Game {
         let mut index = 0;
         while index < pending.len() {
             let (cx, cz) = pending[index];
+            // A column sent again after leaving the view waits until its
+            // unload is queued: otherwise the copy could overtake the unload
+            // and the late unload would remove it from the client.
+            if player.unloads.iter().any(|u| (u.x, u.z) == (cx, cz)) {
+                index += 1;
+                continue;
+            }
             let key = overworld(cx, cz);
             if self.loader.state(key).is_none() {
                 let first = !player.seen.contains(&(cx, cz));
@@ -822,6 +829,177 @@ mod tests {
         assert!(!client.has((3, 0)));
         client.written(batch, &[(3, 0)]);
         assert!(client.has((3, 0)));
+    }
+
+    /// A flat Anvil world, chunks -2..=2, for tests that need a real loader.
+    fn write_flat_world(dir: &std::path::Path) {
+        use fastnbt::{ByteArray, Value};
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        std::fs::create_dir_all(dir.join("region")).unwrap();
+        let mut file = vec![0u8; 8192];
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let mut blocks = vec![0i8; 4096];
+                blocks[..1024].fill(1);
+                let section = Value::Compound(HashMap::from([
+                    ("Y".into(), Value::Byte(0)),
+                    ("Blocks".into(), Value::ByteArray(ByteArray::new(blocks))),
+                    (
+                        "Data".into(),
+                        Value::ByteArray(ByteArray::new(vec![0; 2048])),
+                    ),
+                    (
+                        "BlockLight".into(),
+                        Value::ByteArray(ByteArray::new(vec![0; 2048])),
+                    ),
+                    (
+                        "SkyLight".into(),
+                        Value::ByteArray(ByteArray::new(vec![-1; 2048])),
+                    ),
+                ]));
+                let nbt = fastnbt::to_bytes(&HashMap::from([(
+                    "Level",
+                    Value::Compound(HashMap::from([
+                        ("xPos".into(), Value::Int(x)),
+                        ("zPos".into(), Value::Int(z)),
+                        ("TerrainPopulated".into(), Value::Byte(1)),
+                        ("LightPopulated".into(), Value::Byte(1)),
+                        ("Sections".into(), Value::List(vec![section])),
+                    ])),
+                )]))
+                .unwrap();
+                let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+                zlib.write_all(&nbt).unwrap();
+                let body = zlib.finish().unwrap();
+                let start = file.len() / 4096;
+                file.extend(((body.len() + 1) as u32).to_be_bytes());
+                file.push(2);
+                file.extend(&body);
+                file.resize(file.len().div_ceil(4096) * 4096, 0);
+                let sectors = file.len() / 4096 - start;
+                let slot = (x.rem_euclid(32) + z.rem_euclid(32) * 32) as usize * 4;
+                file[slot..slot + 4]
+                    .copy_from_slice(&((start << 8 | sectors) as u32).to_be_bytes());
+            }
+        }
+        // The chunks span four regions. Slots are local to a region and do
+        // not collide here, so one file serves all four.
+        for (rx, rz) in [(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+            std::fs::write(dir.join("region").join(format!("r.{rx}.{rz}.mca")), &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn resend_waits_for_the_unload_of_the_column() {
+        use crate::players::Players;
+        use ferrite_server::world::WorldReader;
+
+        let dir = std::env::temp_dir().join(format!("ferrite game test {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_flat_world(&dir);
+        let loader = ChunkLoader::new(WorldReader::open(&dir).unwrap(), 32).unwrap();
+        let level = LevelInfo {
+            spawn: (8, 4, 8),
+            game_type: 2, // no random offset
+            generator_name: "flat".into(),
+            hardcore: false,
+        };
+        let options = GameOptions {
+            view_distance: 1,
+            spawn_protection: 0,
+            creative: false,
+            allow_flight: false,
+        };
+        let (requests, receiver) = std::sync::mpsc::channel();
+        let mut game = Game::new(loader, level, options, receiver);
+        let players = Players::new(1);
+        let mut joined = players.join("Alex").unwrap();
+        let session = joined.session;
+        requests
+            .send(WorldRequest::Join {
+                session,
+                name: "Alex".into(),
+                outbox: joined.sender.clone(),
+                position: joined.position_sender.clone(),
+                kick: Arc::clone(&joined.kick),
+            })
+            .unwrap();
+
+        // The network side: take everything queued, report chunks written.
+        let mut log = Vec::new();
+        let drain = |joined: &mut crate::players::Joined, log: &mut Vec<String>| {
+            while let Ok(message) = joined.outbox.try_recv() {
+                match message {
+                    Outgoing::Chunks { batch, columns } => {
+                        let coords: Vec<_> = columns.iter().map(|c| (c.x, c.z)).collect();
+                        log.extend(coords.iter().map(|c| format!("chunk {c:?}")));
+                        requests
+                            .send(WorldRequest::Written {
+                                session,
+                                batch,
+                                columns: coords,
+                            })
+                            .unwrap();
+                    }
+                    Outgoing::Unload(columns) => {
+                        log.extend(columns.iter().map(|u| format!("unload {:?}", (u.x, u.z))));
+                    }
+                }
+            }
+        };
+        for _ in 0..200 {
+            game.tick(32);
+            drain(&mut joined, &mut log);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(log.contains(&"chunk (-1, 0)".to_owned()), "{log:?}");
+
+        // Alex moves east: column x = -1 leaves the view and, viewed by no
+        // one, leaves memory. The connection is behind (queue full), so its
+        // unload stays with the world thread.
+        let fill = |joined: &crate::players::Joined| {
+            while joined.sender.try_send(Outgoing::Unload(Vec::new())).is_ok() {}
+        };
+        fill(&joined);
+        let move_to = |game: &mut Game, x: f64| {
+            let player = game.players.get_mut(&session).unwrap();
+            player.mover.as_mut().unwrap().x = x;
+            game.recentre(session, false);
+        };
+        move_to(&mut game, 24.5);
+        game.flush_unloads(session);
+        assert!(game.loader.state(overworld(-1, 0)).is_none());
+        // Back before the unload went out: the column must be read and
+        // sent again, but only after its unload.
+        move_to(&mut game, 8.5);
+        game.flush_unloads(session);
+        // The network frees the queue between the unload attempt and
+        // streaming: streaming alone must not send the column yet.
+        log.clear();
+        while joined.outbox.try_recv().is_ok() {}
+        for _ in 0..200 {
+            game.loader.publish_ready(32);
+            game.stream(session);
+            drain(&mut joined, &mut log);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!log.contains(&"chunk (-1, 0)".to_owned()), "{log:?}");
+        // Normal ticks: the unload goes first, then the new copy.
+        for _ in 0..200 {
+            game.tick(32);
+            drain(&mut joined, &mut log);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let unload = log.iter().position(|l| l == "unload (-1, 0)");
+        let resend = log.iter().position(|l| l == "chunk (-1, 0)");
+        assert!(
+            matches!((unload, resend), (Some(u), Some(r)) if u < r),
+            "{log:?}"
+        );
+        assert!(game.players[&session].client.has((-1, 0)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
