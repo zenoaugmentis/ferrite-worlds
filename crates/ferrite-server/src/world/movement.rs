@@ -253,9 +253,13 @@ impl Mover {
         // The replay sees only known boxes. A complex shape can stop the
         // client earlier than the replay, never let it further: going
         // further than the known boxes allow is wrong even then.
-        let replayed = (self.x - last_x).hypot(self.z - last_z);
-        let claimed = (to_x - last_x).hypot(to_z - last_z);
-        let past_known_boxes = claimed - replayed > 0.25 && !rules.creative;
+        // Checked per axis: a box limits an axis, and a diagonal move along
+        // a wall keeps most of its length while crossing it.
+        let overshoot = |claimed: f64, replayed: f64, wanted: f64| {
+            (claimed - replayed) * wanted.signum() > 0.25
+        };
+        let past_known_boxes =
+            (overshoot(to_x, self.x, dx) || overshoot(to_z, self.z, dz)) && !rules.creative;
         self.x = to_x;
         self.y = to_y;
         self.z = to_z;
@@ -652,6 +656,13 @@ mod tests {
             Outcome::Corrected(Correction::MovedWrongly)
         );
         assert_eq!((mover.x, mover.z), (1.2, 0.9));
+        // Diagonal, mostly along the wall: 9 blocks along z, 1.8 across the
+        // wall. The total lengths differ by 0.18 only (9.18 against 9.00).
+        let mut mover = confirmed(1.6, 4.0, 0.9, &world);
+        assert_eq!(
+            mover.process(&at(3.4, 4.0, 9.9, true), &world, SURVIVAL),
+            Outcome::Corrected(Correction::MovedWrongly)
+        );
         // Stopped short by the stairs' own shape: trusted.
         let mut mover = confirmed(0.5, 4.0, 1.5, &world);
         assert!(matches!(

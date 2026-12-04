@@ -462,10 +462,16 @@ def replay(args):
         time.sleep(1.0)
         x, z = first_position["x"], first_position["z"]
         y = first_position["eyes_y"] - struct.unpack(">f", struct.pack(">f", 1.62))[0]
-        ferrite.command(f"tp {name} {x!r} {y!r} {z!r}")
+        # First far away: a short hop from the random spawn would not move
+        # the view centre (it moves after 8 blocks) and the unloads during
+        # the walk would differ from vanilla's for that reason alone.
+        ferrite.command(f"tp {name} {x + 200!r} {y!r} {z!r}")
         client.echo(client.wait_teleport(2))
+        time.sleep(0.5)
+        ferrite.command(f"tp {name} {x!r} {y!r} {z!r}")
+        client.echo(client.wait_teleport(3))
         time.sleep(1.0)
-        expected = 2
+        expected = 3
         # Unloads of the move from Ferrite's spawn are not part of the trace.
         setup_unloads = len(client.unloads)
 
@@ -512,6 +518,12 @@ def replay(args):
     print(f"unloads: ferrite {len(unloads)}, vanilla {len(vanilla_unloads)}")
     print(f"  only ferrite: {sorted(set(unloads) - set(vanilla_unloads))}")
     print(f"  only vanilla: {sorted(set(vanilla_unloads) - set(unloads))}")
+    if args.verbose:
+        print("spawn:", client.teleports[0][1])
+        print("setup unloads:", client.unloads[:setup_unloads])
+        print("unloads:", unloads)
+        for line in ferrite.log:
+            print("  | " + line)
     shutil.rmtree(work, ignore_errors=True)
     same_unloads = sorted(unloads) == sorted(vanilla_unloads)
     ok = not corrections and not flagged and not kicked and same_unloads
@@ -533,6 +545,7 @@ def main():
     rep.add_argument("--trace", type=Path, required=True, help="trace JSON from record")
     rep.add_argument("--ferrite", type=Path, required=True, help="ferrite-server binary")
     rep.add_argument("--speed", type=float, default=1.0)
+    rep.add_argument("--verbose", action="store_true", help="print Ferrite's log and every unload")
     args = parser.parse_args()
     if args.command == "record":
         return record(args)

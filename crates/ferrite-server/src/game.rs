@@ -529,8 +529,12 @@ impl Game {
         let mut added = Vec::new();
         for chunk in square {
             if player.view.insert(chunk) {
-                // A column re-entering before its unload went out stays.
-                if player.client.come_back(chunk) {
+                // A column re-entering before its unload went out stays,
+                // if the server still holds it. One dropped from memory
+                // meanwhile (it left every view) is unloaded and sent
+                // again: the reload is read like any other column.
+                let in_memory = self.loader.state(overworld(chunk.0, chunk.1)).is_some();
+                if in_memory && player.client.come_back(chunk) {
                     player.unloads.retain(|u| (u.x, u.z) != chunk);
                 } else {
                     player.pending.push(chunk);
