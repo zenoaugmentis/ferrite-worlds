@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::{PlayReader, Server, handshake, login_start, temp_world_dir};
 use fastnbt::{ByteArray, Value};
@@ -32,6 +33,24 @@ fn flat_section() -> Value {
     blocks[..256].fill(7);
     blocks[256..768].fill(3);
     blocks[768..1024].fill(2);
+    section(blocks)
+}
+
+/// Random block IDs: columns that zlib cannot shrink, to fill socket buffers.
+fn noisy_section(seed: u64) -> Value {
+    let mut state = seed | 1;
+    let blocks = (0..4096)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as i8
+        })
+        .collect();
+    section(blocks)
+}
+
+fn section(blocks: Vec<i8>) -> Value {
     let mut sky = vec![0i8; 2048];
     sky[512..].fill(-1); // 0xff: two nibbles of 15
     Value::Compound(HashMap::from([
@@ -65,7 +84,12 @@ fn expected_flat_column() -> Vec<u8> {
     data
 }
 
-fn chunk_nbt(x: i32, z: i32, populated: bool) -> Vec<u8> {
+fn chunk_nbt(x: i32, z: i32, populated: bool, noisy: bool) -> Vec<u8> {
+    let section = if noisy {
+        noisy_section(((x as u64) << 32) ^ z as u64 ^ 0x9e37_79b9)
+    } else {
+        flat_section()
+    };
     let flag = |on: bool| Value::Byte(i8::from(on));
     fastnbt::to_bytes(&HashMap::from([(
         "Level",
@@ -74,7 +98,7 @@ fn chunk_nbt(x: i32, z: i32, populated: bool) -> Vec<u8> {
             ("zPos".into(), Value::Int(z)),
             ("TerrainPopulated".into(), flag(populated)),
             ("LightPopulated".into(), flag(true)),
-            ("Sections".into(), Value::List(vec![flat_section()])),
+            ("Sections".into(), Value::List(vec![section])),
             (
                 "Biomes".into(),
                 Value::ByteArray(ByteArray::new(vec![1; 256])),
@@ -86,6 +110,11 @@ fn chunk_nbt(x: i32, z: i32, populated: bool) -> Vec<u8> {
 
 /// Writes level.dat and Anvil regions for chunks -4..=4 around (0, 0).
 fn write_world(dir: &Path) {
+    write_world_with(dir, 4, false);
+}
+
+/// Writes level.dat and Anvil regions for chunks -radius..=radius.
+fn write_world_with(dir: &Path, radius: i32, noisy: bool) {
     let level = fastnbt::to_bytes(&HashMap::from([(
         "Data",
         Value::Compound(HashMap::from([
@@ -108,13 +137,13 @@ fn write_world(dir: &Path) {
     // Region coordinates → (chunk x, chunk z, zlib-compressed NBT).
     type Regions = HashMap<(i32, i32), Vec<(i32, i32, Vec<u8>)>>;
     let mut regions = Regions::new();
-    for x in -4..=4 {
-        for z in -4..=4 {
+    for x in -radius..=radius {
+        for z in -radius..=radius {
             if (x, z) == MISSING {
                 continue;
             }
             let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
-            zlib.write_all(&chunk_nbt(x, z, (x, z) != NOT_POPULATED))
+            zlib.write_all(&chunk_nbt(x, z, (x, z) != NOT_POPULATED, noisy))
                 .unwrap();
             regions
                 .entry((x.div_euclid(32), z.div_euclid(32)))
@@ -244,4 +273,43 @@ fn client_gets_level_settings_spawn_and_view_square() {
     );
     let line = server.expect_log("Sent 47 chunks to Steve");
     assert!(line.contains("49 from cache, 0 from disk"), "{line}");
+}
+
+#[test]
+fn duplicate_login_kicks_a_session_that_stopped_reading() {
+    const VIEW: i32 = 10;
+    let dir = temp_world_dir();
+    write_world_with(&dir, VIEW, true);
+    let server = Server::start_in(dir, &["--view-distance", "10"]);
+
+    // The first Alex logs in and stops reading. Incompressible columns fill
+    // the socket buffers, the session blocks on a write and the world thread
+    // fills its chunk queue.
+    let mut stalled = server.connect();
+    stalled
+        .write_all(&[handshake(5, NextState::Login), login_start("Alex")].concat())
+        .unwrap();
+    server.expect_log("Alex[/");
+    std::thread::sleep(Duration::from_secs(3));
+
+    // The same name logs in again and gets the whole view square.
+    let expected = (2 * VIEW + 1).pow(2) as usize - 2; // not populated, missing
+    let again = join(&server, "Alex", expected);
+    assert_eq!(again.columns.len(), expected);
+    server.expect_log("Alex left the game");
+
+    // The server closed the stalled connection: reading it reaches the end
+    // instead of waiting for more data.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buffer = [0u8; 65536];
+    loop {
+        assert!(Instant::now() < deadline, "stalled session still open");
+        match std::io::Read::read(&mut stalled, &mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionAborted => break,
+            Err(error) => panic!("stalled session still open: {error}"),
+        }
+    }
 }

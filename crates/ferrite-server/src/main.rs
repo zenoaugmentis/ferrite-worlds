@@ -16,7 +16,7 @@ use std::time::Duration;
 use ferrite_protocol::play::GameMode;
 use ferrite_server::world::WorldReader;
 use ferrite_server::world::loading::ChunkLoader;
-use ferrite_server::world::spawn::DEFAULT_SPAWN_PROTECTION;
+use ferrite_server::world::spawn::{DEFAULT_SPAWN_PROTECTION, MAX_SPAWN_PROTECTION};
 use ferrite_server::world::tick::run_ticks;
 use tokio::sync::watch;
 
@@ -113,10 +113,15 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
                     .map_err(|_| "--view-distance needs a number")?
                     .clamp(3, 15)
             }
+            // Zero or negative turns protection off, as in vanilla.
             "--spawn-protection" => {
                 spawn_protection = text
                     .parse()
-                    .map_err(|_| "--spawn-protection needs a number")?
+                    .ok()
+                    .filter(|value| *value <= MAX_SPAWN_PROTECTION)
+                    .ok_or(format!(
+                        "--spawn-protection needs a number up to {MAX_SPAWN_PROTECTION}"
+                    ))?
             }
             _ => return Err(format!("unexpected argument {flag}")),
         }
@@ -220,4 +225,37 @@ fn read_until_stop() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Result<Options, String> {
+        let args = ["--world-dir", "w"].iter().chain(extra);
+        parse_args(args.map(OsString::from))
+    }
+
+    #[test]
+    fn spawn_protection_is_bounded() {
+        assert_eq!(parse(&[]).unwrap().spawn_protection, 16);
+        let edge = MAX_SPAWN_PROTECTION.to_string();
+        assert_eq!(
+            parse(&["--spawn-protection", &edge])
+                .unwrap()
+                .spawn_protection,
+            MAX_SPAWN_PROTECTION
+        );
+        // Negative turns protection off in vanilla and is accepted.
+        assert_eq!(
+            parse(&["--spawn-protection", "-1"])
+                .unwrap()
+                .spawn_protection,
+            -1
+        );
+        for bad in ["30000001", "2147483647", "2147483648", "x"] {
+            let error = parse(&["--spawn-protection", bad]).err().unwrap();
+            assert!(error.contains("--spawn-protection"), "{bad}: {error}");
+        }
+    }
 }

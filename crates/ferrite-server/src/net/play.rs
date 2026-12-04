@@ -15,7 +15,8 @@ use flate2::write::ZlibEncoder;
 use std::io::Write as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{Instant, interval_at, sleep_until};
+use tokio::sync::watch;
+use tokio::time::{Instant, interval_at, sleep_until, timeout};
 
 use super::{READ_TIMEOUT, Shared, close, invalid};
 use crate::game::WorldRequest;
@@ -25,6 +26,8 @@ use crate::players::{ChunkColumn, Joined, Outgoing};
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
 /// Reason sent when the client stays silent for [`READ_TIMEOUT`].
 const TIMED_OUT: &str = "Timed out";
+/// How long a kicked client gets to take Disconnect before the socket closes.
+const KICK_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Session {
     pub name: String,
@@ -32,6 +35,9 @@ pub struct Session {
     pub joined: Joined,
     pub stream: TcpStream,
     pub decoder: FrameDecoder,
+    /// A write to the client is in progress. If a kick interrupts it, the
+    /// stream ends mid-frame and cannot carry Disconnect.
+    pub(super) writing: bool,
 }
 
 /// Why the session ended.
@@ -44,7 +50,15 @@ enum End {
 
 impl Session {
     pub async fn run(mut self, shared: &Shared) -> io::Result<()> {
-        let result = self.play(shared).await;
+        // A kick (duplicate login, server stop) wins over everything the
+        // session waits on, including a write to a client that stopped
+        // reading, and does not depend on room in the chunk queue.
+        let mut kicked = self.joined.kicked.clone();
+        let result = tokio::select! {
+            biased;
+            reason = kick_reason(&mut kicked) => Ok(End::Kick(reason)),
+            result = self.play(shared) => result,
+        };
         let _ = shared.world.send(WorldRequest::Leave {
             session: self.joined.session,
         });
@@ -52,14 +66,30 @@ impl Session {
         println!("{} left the game", self.name);
         match result {
             Ok(End::Closed) => Ok(()),
-            Ok(End::Kick(reason)) => {
-                self.stream
-                    .write_all(&play::encode_disconnect(&reason))
-                    .await?;
-                close(self.stream).await
-            }
+            Ok(End::Kick(reason)) => self.kick(&reason).await,
             Err(error) => Err(error),
         }
+    }
+
+    /// Sends Disconnect and closes, without waiting long on a client that
+    /// does not read. After an interrupted write the socket is only closed.
+    async fn kick(self, reason: &str) -> io::Result<()> {
+        if self.writing {
+            return Ok(());
+        }
+        let mut stream = self.stream;
+        let send = async {
+            stream.write_all(&play::encode_disconnect(reason)).await?;
+            close(stream).await
+        };
+        timeout(KICK_SEND_TIMEOUT, send).await.unwrap_or(Ok(()))
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writing = true;
+        self.stream.write_all(bytes).await?;
+        self.writing = false;
+        Ok(())
     }
 
     async fn play(&mut self, shared: &Shared) -> io::Result<End> {
@@ -79,7 +109,7 @@ impl Session {
         let (spawn_x, spawn_y, spawn_z) = settings.level.spawn;
         let mut opening = join.encode();
         opening.extend(play::encode_spawn_position(spawn_x, spawn_y, spawn_z));
-        self.stream.write_all(&opening).await?;
+        self.write(&opening).await?;
         let _ = shared.world.send(WorldRequest::Join {
             session: self.joined.session,
             name: self.name.clone(),
@@ -109,12 +139,11 @@ impl Session {
                     }
                 }
                 _ = keep_alive.tick() => {
-                    self.stream.write_all(&play::encode_keep_alive(keep_alive_id())).await?;
+                    self.write(&play::encode_keep_alive(keep_alive_id())).await?;
                 }
                 message = self.joined.outbox.recv() => match message {
-                    Some(Outgoing::Disconnect(reason)) => return Ok(End::Kick(reason)),
                     Some(Outgoing::Position(position)) => {
-                        self.stream.write_all(&position.encode()).await?;
+                        self.write(&position.encode()).await?;
                         println!(
                             "{}[/{}] logged in with entity id {} at ({:?}, {:?}, {:?})",
                             self.name, self.peer, self.joined.entity_id,
@@ -127,13 +156,28 @@ impl Session {
                         let frame = tokio::task::spawn_blocking(move || encode_bulk(&columns))
                             .await
                             .map_err(io::Error::other)??;
-                        self.stream.write_all(&frame).await?;
+                        self.write(&frame).await?;
                     }
                     None => return Ok(End::Kick(play::SERVER_CLOSED.into())),
                 },
                 _ = shutdown.changed() => return Ok(End::Kick(play::SERVER_CLOSED.into())),
                 _ = sleep_until(deadline) => return Ok(End::Kick(TIMED_OUT.into())),
             }
+        }
+    }
+}
+
+/// Waits until the session is kicked and returns the reason.
+async fn kick_reason(kicked: &mut watch::Receiver<Option<String>>) -> String {
+    loop {
+        // A value sent just before the registry dropped the sender is still
+        // reported; with no value and no sender, no kick can come.
+        let closed = kicked.changed().await.is_err();
+        if let Some(reason) = kicked.borrow_and_update().clone() {
+            return reason;
+        }
+        if closed {
+            return std::future::pending().await;
         }
     }
 }

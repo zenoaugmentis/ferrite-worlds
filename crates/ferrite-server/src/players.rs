@@ -7,13 +7,12 @@ use std::sync::{Arc, Mutex};
 use ferrite_protocol::play::PlayerPosition;
 use ferrite_server::world::Chunk;
 use md5::{Digest, Md5};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-/// Messages from the server to one player's connection task.
+/// Messages from the world thread to one player's connection task. A kick
+/// does not go through this queue: see [`Joined::kicked`].
 #[derive(Debug)]
 pub enum Outgoing {
-    /// Send Play Disconnect with this reason and close.
-    Disconnect(String),
     /// The world placed the player: send Player Position And Look.
     Position(PlayerPosition),
     /// Send these columns in one Map Chunk Bulk.
@@ -63,6 +62,9 @@ pub struct Joined {
     pub outbox: mpsc::Receiver<Outgoing>,
     /// The sending end of `outbox`, for the world thread.
     pub sender: mpsc::Sender<Outgoing>,
+    /// Becomes `Some(reason)` when the server disconnects this session. It is
+    /// separate from `outbox`, so a kick arrives even when chunks fill it.
+    pub kicked: watch::Receiver<Option<String>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,7 +74,7 @@ pub enum JoinError {
 
 struct Entry {
     session: SessionId,
-    outbox: mpsc::Sender<Outgoing>,
+    kick: watch::Sender<Option<String>>,
 }
 
 #[derive(Default)]
@@ -118,14 +120,11 @@ impl Players {
         inner.next_session += 1;
         let entity_id = inner.next_entity_id;
         inner.next_entity_id = inner.next_entity_id.wrapping_add(1);
-        let entry = Entry {
-            session,
-            outbox: sender.clone(),
-        };
-        if let Some(previous) = inner.by_uuid.insert(uuid.clone(), entry) {
-            // A full outbox means that session is already closing.
+        let (kick, kicked) = watch::channel(None);
+        if let Some(previous) = inner.by_uuid.insert(uuid.clone(), Entry { session, kick }) {
+            // The value stays readable after the sender is dropped here.
             let reason = ferrite_protocol::play::DUPLICATE_LOGIN.to_owned();
-            let _ = previous.outbox.try_send(Outgoing::Disconnect(reason));
+            previous.kick.send_replace(Some(reason));
         }
         Ok(Joined {
             session,
@@ -133,6 +132,7 @@ impl Players {
             entity_id,
             outbox,
             sender,
+            kicked,
         })
     }
 
@@ -150,9 +150,7 @@ impl Players {
 
     pub fn disconnect_all(&self, reason: &str) {
         for entry in self.lock().by_uuid.values() {
-            let _ = entry
-                .outbox
-                .try_send(Outgoing::Disconnect(reason.to_owned()));
+            entry.kick.send_replace(Some(reason.to_owned()));
         }
     }
 
@@ -181,14 +179,17 @@ mod tests {
     #[test]
     fn duplicate_login_replaces_the_older_session() {
         let players = Players::new(20);
-        let mut first = players.join("Alex").unwrap();
+        let first = players.join("Alex").unwrap();
+        // The world thread filled the first session's queue with chunks.
+        while first.sender.try_send(Outgoing::Chunks(Vec::new())).is_ok() {}
         let second = players.join("Alex").unwrap();
         assert_eq!(players.online(), 1);
         assert_ne!(first.entity_id, second.entity_id);
-        assert!(matches!(
-            first.outbox.try_recv(),
-            Ok(Outgoing::Disconnect(reason)) if reason == "You logged in from another location"
-        ));
+        assert_eq!(
+            first.kicked.borrow().as_deref(),
+            Some("You logged in from another location")
+        );
+        assert_eq!(*second.kicked.borrow(), None);
         // The older session leaving must not remove the newer one.
         players.leave(&first.uuid, first.session);
         assert_eq!(players.online(), 1);

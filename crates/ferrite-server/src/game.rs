@@ -124,8 +124,9 @@ impl Game {
         // Vanilla 1.7.10: a random offset in the Overworld, except in Adventure.
         if self.level.game_type != 2 {
             let radius = fuzz_radius(self.options.spawn_protection);
-            x += self.random.offset(radius);
-            z += self.random.offset(radius);
+            // level.dat may hold any spawn; stay in range instead of wrapping.
+            x = x.saturating_add(self.random.offset(radius));
+            z = z.saturating_add(self.random.offset(radius));
         }
         self.players.insert(
             session,

@@ -10,10 +10,17 @@ use super::Chunk;
 
 /// Vanilla's default `spawn-protection` in server.properties.
 pub const DEFAULT_SPAWN_PROTECTION: i32 = 16;
+/// The largest accepted `spawn-protection`: the 1.7.10 world ends at
+/// ±30 000 000 blocks, so a wider offset has no meaning.
+pub const MAX_SPAWN_PROTECTION: i32 = 30_000_000;
 
-/// The half-width of vanilla's random spawn offset.
+/// The half-width of vanilla's random spawn offset. Zero or negative
+/// protection (off in vanilla) gives the minimum of 5.
 pub fn fuzz_radius(spawn_protection: i32) -> i32 {
-    (spawn_protection - 6).max(5)
+    spawn_protection
+        .min(MAX_SPAWN_PROTECTION)
+        .saturating_sub(6)
+        .max(5)
 }
 
 /// Vanilla block IDs (1.7.10) whose material does not block movement:
@@ -111,7 +118,7 @@ impl SpawnRandom {
 
     /// Vanilla's offset: `nextInt(2k) - k`, i.e. `-k..k`.
     pub fn offset(&mut self, radius: i32) -> i32 {
-        self.next_int(radius * 2) - radius
+        self.next_int(radius.saturating_mul(2)) - radius
     }
 }
 
@@ -138,6 +145,14 @@ mod tests {
     fn offset_stays_in_vanilla_range() {
         assert_eq!(fuzz_radius(DEFAULT_SPAWN_PROTECTION), 10);
         assert_eq!(fuzz_radius(0), 5);
+        // Extremes do not overflow (debug builds panic on overflow).
+        assert_eq!(fuzz_radius(i32::MIN), 5);
+        assert_eq!(fuzz_radius(i32::MAX), MAX_SPAWN_PROTECTION - 6);
+        let mut wide = SpawnRandom::from_clock();
+        for radius in [fuzz_radius(i32::MAX), i32::MAX] {
+            let offset = wide.offset(radius);
+            assert!((-radius..radius).contains(&offset));
+        }
         let mut random = SpawnRandom(42);
         let offsets: Vec<i32> = (0..2000).map(|_| random.offset(10)).collect();
         assert!(offsets.iter().all(|offset| (-10..10).contains(offset)));
