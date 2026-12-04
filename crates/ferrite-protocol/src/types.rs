@@ -95,6 +95,21 @@ impl<'a> PayloadReader<'a> {
         Ok(i32::from_be_bytes(bytes.try_into().expect("4 bytes")))
     }
 
+    pub fn double(&mut self) -> Result<f64, DecodeError> {
+        let bytes = self.take(8)?;
+        Ok(f64::from_be_bytes(bytes.try_into().expect("8 bytes")))
+    }
+
+    pub fn float(&mut self) -> Result<f32, DecodeError> {
+        let bytes = self.take(4)?;
+        Ok(f32::from_be_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
+    /// A Boolean byte: vanilla reads any non-zero value as true.
+    pub fn boolean(&mut self) -> Result<bool, DecodeError> {
+        Ok(self.take(1)?[0] != 0)
+    }
+
     /// Reads a VarInt-prefixed UTF-8 string of at most `max_chars` characters.
     /// The byte length is limited to `max_chars * 4` before any bytes are read.
     pub fn string(&mut self, max_chars: usize) -> Result<&'a str, DecodeError> {

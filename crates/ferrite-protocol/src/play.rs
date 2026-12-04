@@ -9,6 +9,7 @@ pub const KEEP_ALIVE_ID: i32 = 0x00;
 pub const JOIN_GAME_ID: i32 = 0x01;
 pub const SPAWN_POSITION_ID: i32 = 0x05;
 pub const PLAYER_POSITION_AND_LOOK_ID: i32 = 0x08;
+pub const CHUNK_DATA_ID: i32 = 0x21;
 pub const MAP_CHUNK_BULK_ID: i32 = 0x26;
 pub const DISCONNECT_ID: i32 = 0x40;
 
@@ -48,6 +49,90 @@ pub fn encode_map_chunk_bulk(
             .unsigned_short(column.add_bitmap);
     }
     encode_frame(MAP_CHUNK_BULK_ID, &payload.into_bytes())
+}
+
+/// S→C `0x21` Chunk Data: `Int x, Int z, Bool ground-up, UShort primary,
+/// UShort add, Int length` and the zlib data. Ground-up with an empty
+/// primary bitmap unloads the column on the client; vanilla still sends the
+/// compressed biome array then.
+pub fn encode_chunk_data(
+    x: i32,
+    z: i32,
+    ground_up: bool,
+    primary_bitmap: u16,
+    add_bitmap: u16,
+    compressed: &[u8],
+) -> Vec<u8> {
+    let length = i32::try_from(compressed.len()).expect("chunk data longer than i32::MAX");
+    let payload = PayloadWriter::new()
+        .int(x)
+        .int(z)
+        .boolean(ground_up)
+        .unsigned_short(primary_bitmap)
+        .unsigned_short(add_bitmap)
+        .int(length)
+        .bytes(compressed)
+        .into_bytes();
+    encode_frame(CHUNK_DATA_ID, &payload)
+}
+
+/// C→S `0x03` Player (on ground only).
+pub const PLAYER_ID: i32 = 0x03;
+/// C→S `0x04` Player Position: feet X, feet Y, stance (eye Y), Z, on ground.
+pub const PLAYER_POSITION_ID: i32 = 0x04;
+/// C→S `0x05` Player Look: yaw, pitch, on ground.
+pub const PLAYER_LOOK_ID: i32 = 0x05;
+/// C→S `0x06` Player Position And Look.
+pub const PLAYER_POSITION_LOOK_ID: i32 = 0x06;
+
+/// One of the C→S Player packets `0x03`–`0x06`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerMovement {
+    /// Feet X, feet Y, stance (eye Y) and Z.
+    pub position: Option<(f64, f64, f64, f64)>,
+    /// Yaw and pitch in degrees.
+    pub look: Option<(f32, f32)>,
+    pub on_ground: bool,
+}
+
+/// Decodes a C→S Player packet; `None` for other packet IDs.
+pub fn decode_player_movement(
+    id: i32,
+    payload: &[u8],
+) -> Option<Result<PlayerMovement, DecodeError>> {
+    let (has_position, has_look) = match id {
+        PLAYER_ID => (false, false),
+        PLAYER_POSITION_ID => (true, false),
+        PLAYER_LOOK_ID => (false, true),
+        PLAYER_POSITION_LOOK_ID => (true, true),
+        _ => return None,
+    };
+    let mut reader = PayloadReader::new(payload);
+    let mut read = || {
+        let position = if has_position {
+            Some((
+                reader.double()?,
+                reader.double()?,
+                reader.double()?,
+                reader.double()?,
+            ))
+        } else {
+            None
+        };
+        let look = if has_look {
+            Some((reader.float()?, reader.float()?))
+        } else {
+            None
+        };
+        let on_ground = reader.boolean()?;
+        Ok(PlayerMovement {
+            position,
+            look,
+            on_ground,
+        })
+    };
+    let movement = read();
+    Some(movement.and_then(|movement| reader.finish().map(|()| movement)))
 }
 
 /// Vanilla's limit for one frame: the largest 3-byte VarInt.
@@ -253,6 +338,59 @@ mod tests {
             &decoded.payload[22..],
             &[
                 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0x80, 0x01, 0x80, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn player_movement_packets() {
+        // Captured from the vanilla client on the S09 stand (D09).
+        let mut position = Vec::new();
+        for value in [466.69999998807907_f64, 4.0, 5.62, -550.5] {
+            position.extend(value.to_be_bytes());
+        }
+        position.push(1);
+        let decoded = decode_player_movement(PLAYER_POSITION_ID, &position)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decoded.position,
+            Some((466.69999998807907, 4.0, 5.62, -550.5))
+        );
+        assert!(decoded.on_ground && decoded.look.is_none());
+        let look = [0x42, 0xb4, 0, 0, 0xc1, 0x20, 0, 0, 0];
+        let decoded = decode_player_movement(PLAYER_LOOK_ID, &look)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.look, Some((90.0, -10.0)));
+        assert_eq!(
+            decode_player_movement(PLAYER_ID, &[1, 0]).unwrap(),
+            Err(DecodeError::TrailingBytes(1))
+        );
+        assert!(decode_player_movement(0x0a, &[]).is_none());
+    }
+
+    #[test]
+    fn chunk_unload_layout() {
+        // S09 capture: unload of column (25, -37), biomes of plains.
+        let frame = encode_chunk_data(
+            25,
+            -37,
+            true,
+            0,
+            0,
+            &[
+                0x78, 0x9c, 0x63, 0x64, 0x1c, 0xd9, 0x00, 0x00, 0x81, 0x80, 0x01, 0x01,
+            ],
+        );
+        let mut decoder = FrameDecoder::new(MAX_PLAY_FRAME);
+        decoder.feed(&frame);
+        let decoded = decoder.next_frame().unwrap().unwrap();
+        assert_eq!(decoded.id, CHUNK_DATA_ID);
+        assert_eq!(
+            decoded.payload[..17],
+            [
+                0, 0, 0, 0x19, 0xff, 0xff, 0xff, 0xdb, 1, 0, 0, 0, 0, 0, 0, 0, 12
             ]
         );
     }

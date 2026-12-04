@@ -1,6 +1,7 @@
 //! A player's Play session: the initial packets (D05), the position and the
-//! chunks the world thread sends (D08), keep-alive, reading C→S packets, and
-//! leaving by close, kick, timeout or server stop.
+//! chunks the world thread sends (D08), movement packets to the world thread
+//! and chunk unloads (D09), keep-alive, and leaving by close, kick, timeout
+//! or server stop.
 
 use std::io;
 use std::net::SocketAddr;
@@ -20,7 +21,7 @@ use tokio::time::{Instant, interval_at, sleep_until, timeout};
 
 use super::{READ_TIMEOUT, Shared, close, invalid};
 use crate::game::WorldRequest;
-use crate::players::{ChunkColumn, Joined, Outgoing};
+use crate::players::{ChunkColumn, Joined, Outgoing, UnloadColumn};
 
 /// Vanilla 1.7.10 sends Keep Alive about every 2 s (D05 capture: 2.05 s).
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(2);
@@ -114,7 +115,11 @@ impl Session {
             session: self.joined.session,
             name: self.name.clone(),
             outbox: self.joined.sender.clone(),
+            position: self.joined.position_sender.clone(),
+            kick: std::sync::Arc::clone(&self.joined.kick),
         });
+        let mut position = self.joined.position.clone();
+        let mut logged_in = false;
 
         let mut shutdown = shared.shutdown.clone();
         let mut keep_alive = interval_at(Instant::now() + KEEP_ALIVE_INTERVAL, KEEP_ALIVE_INTERVAL);
@@ -131,32 +136,64 @@ impl Session {
                     self.decoder.feed(&chunk[..read]);
                     while let Some(frame) = self.decoder.next_frame().map_err(invalid)? {
                         // Keep Alive is checked for its layout; vanilla ignores
-                        // a wrong ID. Other C→S packets (settings, brand,
-                        // movement) are skipped until the game uses them.
+                        // a wrong ID. Movement goes to the world thread. Other
+                        // C→S packets (settings, brand) are skipped until the
+                        // game uses them.
                         if frame.id == KEEP_ALIVE_ID {
                             play::decode_keep_alive(&frame.payload).map_err(invalid)?;
+                        } else if let Some(movement) =
+                            play::decode_player_movement(frame.id, &frame.payload)
+                        {
+                            let movement = movement.map_err(invalid)?;
+                            let _ = shared.world.send(WorldRequest::Move {
+                                session: self.joined.session,
+                                movement,
+                            });
                         }
                     }
                 }
                 _ = keep_alive.tick() => {
                     self.write(&play::encode_keep_alive(keep_alive_id())).await?;
                 }
-                message = self.joined.outbox.recv() => match message {
-                    Some(Outgoing::Position(position)) => {
-                        self.write(&position.encode()).await?;
+                changed = position.changed() => {
+                    if changed.is_err() {
+                        return Ok(End::Kick(play::SERVER_CLOSED.into()));
+                    }
+                    let Some(target) = *position.borrow_and_update() else {
+                        continue;
+                    };
+                    self.write(&target.encode()).await?;
+                    if !logged_in {
+                        logged_in = true;
                         println!(
                             "{}[/{}] logged in with entity id {} at ({:?}, {:?}, {:?})",
                             self.name, self.peer, self.joined.entity_id,
-                            position.x, position.y, position.z
+                            target.x, target.y, target.z
                         );
                         println!("{} joined the game", self.name);
                     }
-                    Some(Outgoing::Chunks(columns)) => {
+                }
+                message = self.joined.outbox.recv() => match message {
+                    Some(Outgoing::Unload(columns)) => {
+                        let frames = tokio::task::spawn_blocking(move || encode_unloads(&columns))
+                            .await
+                            .map_err(io::Error::other)??;
+                        self.write(&frames).await?;
+                    }
+                    Some(Outgoing::Chunks { batch, columns }) => {
+                        let coords = columns.iter().map(|c| (c.x, c.z)).collect();
                         // zlib is CPU work: keep it off the network threads.
                         let frame = tokio::task::spawn_blocking(move || encode_bulk(&columns))
                             .await
                             .map_err(io::Error::other)??;
                         self.write(&frame).await?;
+                        // Only now the client can have these columns: the
+                        // world checks movement against written ones (D09).
+                        let _ = shared.world.send(WorldRequest::Written {
+                            session: self.joined.session,
+                            batch,
+                            columns: coords,
+                        });
                     }
                     None => return Ok(End::Kick(play::SERVER_CLOSED.into())),
                 },
@@ -203,6 +240,25 @@ fn encode_bulk(columns: &[ChunkColumn]) -> io::Result<Vec<u8>> {
         &zlib.finish()?,
         &placement,
     ))
+}
+
+/// Chunk Data packets that unload columns on the client: ground-up with no
+/// sections, carrying the zlib-compressed biomes as vanilla does (D09 capture).
+fn encode_unloads(columns: &[UnloadColumn]) -> io::Result<Vec<u8>> {
+    let mut frames = Vec::new();
+    for column in columns {
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(&column.biomes[..])?;
+        frames.extend(play::encode_chunk_data(
+            column.x,
+            column.z,
+            true,
+            0,
+            0,
+            &zlib.finish()?,
+        ));
+    }
+    Ok(frames)
 }
 
 /// Vanilla uses a random Int; the low bits of the clock serve the same purpose.

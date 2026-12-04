@@ -3,6 +3,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{Chunk, Dimension, WorldReader};
 
@@ -38,6 +39,14 @@ struct Completion {
     result: io::Result<Option<Chunk>>,
 }
 
+/// Test and diagnostics aid (`--debug-chunk-delay`): publish a finished
+/// read only after `delay`, for one column or, with `chunk: None`, for all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkDelay {
+    pub delay: Duration,
+    pub chunk: Option<(i32, i32)>,
+}
+
 struct Entry {
     request_id: u64,
     state: ChunkState,
@@ -50,6 +59,9 @@ pub struct ChunkLoader {
     capacity: usize,
     outstanding: usize,
     next_id: u64,
+    delays: Vec<ChunkDelay>,
+    /// Finished reads waiting out their delay.
+    held: Vec<(Instant, Completion)>,
 }
 
 impl ChunkLoader {
@@ -92,7 +104,22 @@ impl ChunkLoader {
             capacity,
             outstanding: 0,
             next_id: 0,
+            delays: Vec::new(),
+            held: Vec::new(),
         })
+    }
+
+    /// Delays publishing of finished reads (see [`ChunkDelay`]).
+    pub fn set_delays(&mut self, delays: Vec<ChunkDelay>) {
+        self.delays = delays;
+    }
+
+    fn delay_of(&self, key: ChunkKey) -> Option<Duration> {
+        self.delays
+            .iter()
+            .filter(|d| d.chunk.is_none_or(|chunk| chunk == (key.x, key.z)))
+            .map(|d| d.delay)
+            .max()
     }
 
     pub fn request(&mut self, key: ChunkKey) -> io::Result<RequestStatus> {
@@ -134,10 +161,22 @@ impl ChunkLoader {
     }
 
     pub fn publish_ready(&mut self, budget: usize) {
-        for _ in 0..budget {
-            let Ok(completion) = self.completions.try_recv() else {
-                break;
+        let now = Instant::now();
+        let mut published = 0;
+        while published < budget {
+            let completion = if let Some(index) = self.held.iter().position(|(at, _)| *at <= now) {
+                self.held.swap_remove(index).1
+            } else {
+                let Ok(completion) = self.completions.try_recv() else {
+                    break;
+                };
+                if let Some(delay) = self.delay_of(completion.request.key) {
+                    self.held.push((now + delay, completion));
+                    continue;
+                }
+                completion
             };
+            published += 1;
             self.outstanding -= 1;
 
             let Request { key, id } = completion.request;

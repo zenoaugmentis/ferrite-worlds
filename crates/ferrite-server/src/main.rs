@@ -15,14 +15,14 @@ use std::time::Duration;
 
 use ferrite_protocol::play::GameMode;
 use ferrite_server::world::WorldReader;
-use ferrite_server::world::loading::ChunkLoader;
+use ferrite_server::world::loading::{ChunkDelay, ChunkLoader};
 use ferrite_server::world::spawn::{DEFAULT_SPAWN_PROTECTION, MAX_SPAWN_PROTECTION};
 use ferrite_server::world::tick::run_ticks;
 use tokio::sync::watch;
 
 const USAGE: &str = "Usage: ferrite-server --world-dir <path> [--bind <ip>] [--port <port>] \
                      [--motd <text>] [--max-players <n>] [--gamemode <0-2>] \
-                     [--difficulty <0-3>] [--view-distance <3-15>] [--spawn-protection <n>]";
+                     [--difficulty <0-3>] [--view-distance <3-15>] [--spawn-protection <n>]                      [--allow-flight <true|false>] [--debug-chunk-delay <ms>[@<cx>,<cz>]]...";
 
 /// On `stop`, how long players get to receive "Server closed".
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -36,6 +36,8 @@ struct Options {
     difficulty: u8,
     view_distance: i32,
     spawn_protection: i32,
+    allow_flight: bool,
+    chunk_delays: Vec<ChunkDelay>,
 }
 
 fn main() -> ExitCode {
@@ -68,6 +70,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
     let mut difficulty = 1;
     let mut view_distance = 10;
     let mut spawn_protection = DEFAULT_SPAWN_PROTECTION;
+    let mut allow_flight = false;
+    let mut chunk_delays = Vec::new();
 
     while let Some(flag) = args.next() {
         let flag = flag
@@ -123,6 +127,17 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
                         "--spawn-protection needs a number up to {MAX_SPAWN_PROTECTION}"
                     ))?
             }
+            "--allow-flight" => {
+                allow_flight = match text.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err("--allow-flight needs true or false".into()),
+                }
+            }
+            "--debug-chunk-delay" => chunk_delays.push(
+                parse_chunk_delay(&text)
+                    .ok_or("--debug-chunk-delay needs <ms> or <ms>@<cx>,<cz>")?,
+            ),
             _ => return Err(format!("unexpected argument {flag}")),
         }
     }
@@ -137,6 +152,23 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
         difficulty,
         view_distance,
         spawn_protection,
+        allow_flight,
+        chunk_delays,
+    })
+}
+
+/// `<ms>` delays every chunk, `<ms>@<cx>,<cz>` one column.
+fn parse_chunk_delay(text: &str) -> Option<ChunkDelay> {
+    let (ms, chunk) = match text.split_once('@') {
+        Some((ms, at)) => {
+            let (x, z) = at.split_once(',')?;
+            (ms, Some((x.trim().parse().ok()?, z.trim().parse().ok()?)))
+        }
+        None => (text, None),
+    };
+    Some(ChunkDelay {
+        delay: Duration::from_millis(ms.parse().ok()?),
+        chunk,
     })
 }
 
@@ -150,6 +182,10 @@ fn run(options: Options) -> io::Result<()> {
     let level = world.level_info();
     let world_path = world.path().to_owned();
     let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY)?;
+    if !options.chunk_delays.is_empty() {
+        println!("Debug: delaying chunks {:?}", options.chunk_delays);
+        chunks.set_delays(options.chunk_delays.clone());
+    }
     // D07: start reading the spawn chunk before anyone joins.
     let (spawn_x, _, spawn_z) = level.spawn;
     chunks.request(ferrite_server::world::loading::ChunkKey {
@@ -164,6 +200,8 @@ fn run(options: Options) -> io::Result<()> {
         game::GameOptions {
             view_distance: options.view_distance,
             spawn_protection: options.spawn_protection,
+            creative: options.game_mode == GameMode::Creative,
+            allow_flight: options.allow_flight,
         },
         world_rx,
     );
@@ -183,7 +221,7 @@ fn run(options: Options) -> io::Result<()> {
             difficulty: options.difficulty,
             level,
         },
-        world: world_tx,
+        world: world_tx.clone(),
         shutdown,
     });
 
@@ -197,7 +235,7 @@ fn run(options: Options) -> io::Result<()> {
     thread::Builder::new()
         .name("console".into())
         .spawn(move || {
-            let _ = shutdown_tx.send(read_until_stop());
+            let _ = shutdown_tx.send(read_console(&world_tx));
         })?;
 
     let tick_result = run_ticks(shutdown_rx, || game.tick(CHUNK_PUBLISH_BUDGET));
@@ -218,11 +256,15 @@ fn run(options: Options) -> io::Result<()> {
     tick_result
 }
 
-fn read_until_stop() -> io::Result<()> {
+/// Reads console commands until `stop`; others go to the world thread.
+fn read_console(world: &game::WorldSender) -> io::Result<()> {
     for line in io::stdin().lock().lines() {
-        if line?.trim() == "stop" {
+        let line = line?;
+        let command = line.trim().trim_start_matches('/');
+        if command == "stop" {
             break;
         }
+        let _ = world.send(game::WorldRequest::Console(command.to_owned()));
     }
     Ok(())
 }
@@ -234,6 +276,34 @@ mod tests {
     fn parse(extra: &[&str]) -> Result<Options, String> {
         let args = ["--world-dir", "w"].iter().chain(extra);
         parse_args(args.map(OsString::from))
+    }
+
+    #[test]
+    fn movement_flags() {
+        assert!(!parse(&[]).unwrap().allow_flight);
+        assert!(parse(&["--allow-flight", "true"]).unwrap().allow_flight);
+        assert!(parse(&["--allow-flight", "1"]).is_err());
+        let options = parse(&[
+            "--debug-chunk-delay",
+            "500",
+            "--debug-chunk-delay",
+            "3000@1,-2",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.chunk_delays,
+            [
+                ChunkDelay {
+                    delay: Duration::from_millis(500),
+                    chunk: None
+                },
+                ChunkDelay {
+                    delay: Duration::from_secs(3),
+                    chunk: Some((1, -2))
+                }
+            ]
+        );
+        assert!(parse(&["--debug-chunk-delay", "5@1"]).is_err());
     }
 
     #[test]
