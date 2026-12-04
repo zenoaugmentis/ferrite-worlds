@@ -8,17 +8,28 @@
 //! the view square centred on the player (recentred after 8 blocks, as
 //! vanilla's `PlayerManager` does), unload columns that leave it on the
 //! client, and drop a chunk from memory once no player's view holds it.
+//!
+//! D10: break blocks by hand and place them in creative like vanilla, send
+//! the changes to every client that has the column, and save changed
+//! chunks (on unload, every 900 ticks, on `save-all` and on stop) and each
+//! player's position (`playerdata/<uuid>.dat`, on leave and with the world).
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
+use ferrite_protocol::interact::{
+    self as packets, BlockRecord, Digging, EFFECT_BLOCK_BREAK, ItemStack, Placement,
+};
 use ferrite_protocol::play::{MAX_BULK_COLUMNS, PlayerMovement, PlayerPosition};
 use ferrite_server::world::collision::BlockView;
+use ferrite_server::world::interact::{self, DIG_REACH_SQ, EARLY_FINISH, PLACE_REACH_SQ};
 use ferrite_server::world::loading::{ChunkKey, ChunkLoader, ChunkState, RequestStatus};
 use ferrite_server::world::movement::{Correction, MovePacket, Mover, Outcome, Rules};
+use ferrite_server::world::player_data::{PlayerData, PlayerFiles};
 use ferrite_server::world::spawn::{SpawnRandom, fuzz_radius, spawn_y};
-use ferrite_server::world::{Dimension, LevelInfo};
+use ferrite_server::world::{Dimension, LevelInfo, blocks};
 use tokio::sync::mpsc::Sender as Outbox;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
@@ -30,6 +41,8 @@ pub enum WorldRequest {
     Join {
         session: SessionId,
         name: String,
+        /// Names the player's file in `playerdata`.
+        uuid: String,
         outbox: Outbox<Outgoing>,
         /// Teleports and corrections: only the latest matters, and it must
         /// not wait behind chunks in `outbox`.
@@ -49,8 +62,29 @@ pub enum WorldRequest {
         batch: u64,
         columns: Vec<(i32, i32)>,
     },
+    /// Digging, placing and the held item (D10).
+    Act {
+        session: SessionId,
+        action: Action,
+    },
     /// A console line other than `stop`.
     Console(String),
+}
+
+/// A client packet about blocks or the held item.
+#[derive(Debug)]
+pub enum Action {
+    Dig(Digging),
+    Place(Placement),
+    /// The hotbar slot in hand.
+    HeldItem(i16),
+    /// Entity Action: 1 starts sneaking, 2 stops.
+    Entity(u8),
+    /// A creative player put a stack into a window slot.
+    Creative {
+        slot: i16,
+        stack: Option<ItemStack>,
+    },
 }
 
 /// Handle for network tasks.
@@ -60,8 +94,17 @@ pub struct GameOptions {
     pub view_distance: i32,
     pub spawn_protection: i32,
     pub creative: bool,
+    /// Adventure players may not break or place blocks by hand.
+    pub adventure: bool,
     pub allow_flight: bool,
+    /// Where the world and its `playerdata` are.
+    pub world_dir: PathBuf,
 }
+
+/// Vanilla saves players and changed chunks every 900 ticks (45 s).
+const AUTOSAVE_TICKS: u64 = 900;
+/// Hotbar size; window slots 36..=44 hold it.
+const HOTBAR: usize = 9;
 
 /// Vanilla recentres a player's chunks after 8 blocks (squared: 64).
 const RECENTRE_DISTANCE_SQ: f64 = 64.0;
@@ -96,8 +139,21 @@ enum Phase {
     Playing,
 }
 
+/// Changed blocks of one column, to send together.
+type ColumnChanges = ((i32, i32), Vec<(i32, i32, i32)>);
+
+/// A dig in progress: where it started, and the tick it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dig {
+    at: (i32, i32, i32),
+    tick: u64,
+}
+
 struct Player {
     name: String,
+    uuid: String,
+    /// The player's file as read (or new): its unknown tags are kept.
+    data: PlayerData,
     outbox: Outbox<Outgoing>,
     position: watch::Sender<Option<PlayerPosition>>,
     kick: Arc<watch::Sender<Option<String>>>,
@@ -123,10 +179,24 @@ struct Player {
     last_teleport_tick: u64,
     /// The chunk the player was last held at and the tick it was logged.
     held_logged: Option<((i32, i32), u64)>,
+    sneaking: bool,
+    held_slot: usize,
+    /// What a creative player put in the hotbar. Survival players have
+    /// no inventory yet: their hands are empty.
+    hotbar: [Option<ItemStack>; HOTBAR],
+    /// The last dig started (vanilla's partially destroyed block).
+    dig: Option<Dig>,
+    /// A dig finished too early, broken once its time is up.
+    finishing: Option<Dig>,
+    /// Blocks to send to this client, as they are when sent.
+    changed: Vec<(i32, i32, i32)>,
 }
 
 pub struct Game {
     loader: ChunkLoader,
+    files: PlayerFiles,
+    /// Loaded chunks changed since they were last saved.
+    dirty: HashSet<(i32, i32)>,
     level: LevelInfo,
     options: GameOptions,
     random: SpawnRandom,
@@ -184,6 +254,12 @@ impl ClientChunks {
 
     fn has(&self, column: (i32, i32)) -> bool {
         self.written.contains(&column)
+    }
+
+    /// The client has the column or will have it: changes to it must
+    /// follow the copy on its way.
+    fn may_have(&self, column: (i32, i32)) -> bool {
+        self.queued.contains_key(&column) || self.leaving.contains_key(&column)
     }
 
     #[cfg(test)]
@@ -258,6 +334,8 @@ impl Game {
     ) -> Self {
         Self {
             loader,
+            files: PlayerFiles::new(&options.world_dir),
+            dirty: HashSet::new(),
             level,
             options,
             random: SpawnRandom::from_clock(),
@@ -276,11 +354,13 @@ impl Game {
                 WorldRequest::Join {
                     session,
                     name,
+                    uuid,
                     outbox,
                     position,
                     kick,
-                } => self.join(session, name, outbox, position, kick),
+                } => self.join(session, name, uuid, outbox, position, kick),
                 WorldRequest::Leave { session } => self.leave(session),
+                WorldRequest::Act { session, action } => self.act(session, action),
                 WorldRequest::Move { session, movement } => self.movement(session, movement),
                 WorldRequest::Written {
                     session,
@@ -299,16 +379,116 @@ impl Game {
         for session in sessions {
             self.advance(session);
         }
+        if self.tick.is_multiple_of(AUTOSAVE_TICKS) {
+            self.save(false);
+        }
+    }
+
+    /// Saves every player and every changed chunk, as vanilla's autosave
+    /// and `save-all` do; with `wait`, until the chunks are on disk.
+    pub fn save(&mut self, wait: bool) {
+        let sessions: Vec<SessionId> = self.players.keys().copied().collect();
+        for session in sessions {
+            self.save_player(session);
+        }
+        let mut dirty: Vec<(i32, i32)> = self.dirty.drain().collect();
+        dirty.sort_unstable();
+        for (x, z) in dirty {
+            if let Err(error) = self.loader.save(overworld(x, z)) {
+                eprintln!("ferrite-server: saving chunk ({x}, {z}): {error}");
+            }
+        }
+        if wait && let Err(error) = self.loader.flush() {
+            eprintln!("ferrite-server: saving the world: {error}");
+        }
+    }
+
+    fn save_player(&mut self, session: SessionId) {
+        let Some(player) = self.players.get_mut(&session) else {
+            return;
+        };
+        let Some(mover) = &player.mover else {
+            return; // never placed: nothing new to keep
+        };
+        player.data.pos = Some((mover.x, mover.y, mover.z));
+        player.data.rotation = (mover.yaw, mover.pitch);
+        player.data.on_ground = mover.on_ground();
+        player.data.fall_distance = mover.fall_distance();
+        if let Err(error) = self.files.save(&player.uuid, &player.data) {
+            eprintln!("ferrite-server: saving {}: {error}", player.name);
+        }
     }
 
     fn join(
         &mut self,
         session: SessionId,
         name: String,
+        uuid: String,
         outbox: Outbox<Outgoing>,
         position: watch::Sender<Option<PlayerPosition>>,
         kick: Arc<watch::Sender<Option<String>>>,
     ) {
+        // The same player still here (logged in again): it leaves first,
+        // saved, so this session reads where it was.
+        let older: Vec<SessionId> = self
+            .players
+            .iter()
+            .filter(|(_, player)| player.uuid == uuid)
+            .map(|(session, _)| *session)
+            .collect();
+        for older in older {
+            self.leave(older);
+        }
+        let data = match self.files.load(&uuid) {
+            Ok(data) => data,
+            Err(error) => {
+                // Vanilla starts such a player afresh, as new.
+                eprintln!("ferrite-server: player file of {name}: {error}");
+                None
+            }
+        };
+        let saved = data
+            .as_ref()
+            .and_then(|data| data.pos.map(|pos| (pos, data.clone())));
+        let mut player = Player {
+            name,
+            uuid,
+            data: data.unwrap_or_default(),
+            outbox,
+            position,
+            kick,
+            phase: Phase::Playing,
+            mover: None,
+            view: HashSet::new(),
+            pending: Vec::new(),
+            client: ClientChunks::default(),
+            unloads: Vec::new(),
+            managed: (0.0, 0.0),
+            seen: HashSet::new(),
+            stats: Stats::default(),
+            first_view_logged: false,
+            last_teleport_tick: 0,
+            held_logged: None,
+            sneaking: false,
+            held_slot: 0,
+            hotbar: Default::default(),
+            dig: None,
+            finishing: None,
+            changed: Vec::new(),
+        };
+        // A known player comes back where the file says (D10).
+        if let Some(((x, y, z), data)) = saved {
+            let mut mover = Mover::new(x, y, z);
+            mover.yaw = data.rotation.0;
+            mover.pitch = data.rotation.1;
+            mover.restore(data.on_ground, data.fall_distance);
+            player.managed = (x, z);
+            player.mover = Some(mover);
+            self.players.insert(session, player);
+            self.send_position(session);
+            self.recentre(session, true);
+            return;
+        }
         let (mut x, _, mut z) = self.level.spawn;
         // Vanilla 1.7.10: a random offset in the Overworld, except in Adventure.
         if self.level.game_type != 2 {
@@ -317,30 +497,12 @@ impl Game {
             x = x.saturating_add(self.random.offset(radius));
             z = z.saturating_add(self.random.offset(radius));
         }
-        self.players.insert(
-            session,
-            Player {
-                name,
-                outbox,
-                position,
-                kick,
-                phase: Phase::Placing { x, z },
-                mover: None,
-                view: HashSet::new(),
-                pending: Vec::new(),
-                client: ClientChunks::default(),
-                unloads: Vec::new(),
-                managed: (0.0, 0.0),
-                seen: HashSet::new(),
-                stats: Stats::default(),
-                first_view_logged: false,
-                last_teleport_tick: 0,
-                held_logged: None,
-            },
-        );
+        player.phase = Phase::Placing { x, z };
+        self.players.insert(session, player);
     }
 
     fn leave(&mut self, session: SessionId) {
+        self.save_player(session);
         if let Some(player) = self.players.remove(&session) {
             for chunk in player.view {
                 self.release(chunk);
@@ -354,6 +516,13 @@ impl Game {
             *count -= 1;
             if *count == 0 {
                 self.viewers.remove(&chunk);
+                // A changed chunk is written before it leaves memory; a
+                // later read is queued after the write.
+                if self.dirty.remove(&chunk)
+                    && let Err(error) = self.loader.save(overworld(chunk.0, chunk.1))
+                {
+                    eprintln!("ferrite-server: saving chunk {chunk:?}: {error}");
+                }
                 self.loader.unload(overworld(chunk.0, chunk.1));
             }
         }
@@ -388,7 +557,9 @@ impl Game {
             }
             Phase::Playing => {
                 self.resend_unconfirmed(session);
+                self.finish_dig(session);
                 self.flush_unloads(session);
+                self.flush_changes(session);
                 self.stream(session);
             }
         }
@@ -696,6 +867,528 @@ impl Game {
         }
     }
 
+    fn act(&mut self, session: SessionId, action: Action) {
+        // Vanilla 1.7.10: an adventure player's hand breaks nothing
+        // (`isCurrentToolAdventureModeExempt`) and may not edit
+        // (`allowEdit`); the client is told the blocks back.
+        if self.options.adventure {
+            match &action {
+                Action::Dig(Digging {
+                    status: 0..=2,
+                    x,
+                    y,
+                    z,
+                    ..
+                }) => {
+                    return self.tell(session, *x, *y, *z);
+                }
+                &Action::Place(Placement {
+                    x, y, z, direction, ..
+                }) => {
+                    if direction != 255 {
+                        self.tell(session, x, y, z);
+                        let (ax, ay, az) = interact::offset(x, y, z, direction);
+                        self.tell(session, ax, ay, az);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        match action {
+            Action::Dig(digging) => self.dig(session, digging),
+            Action::Place(placement) => self.place(session, placement),
+            Action::HeldItem(slot) => {
+                let Some(player) = self.players.get_mut(&session) else {
+                    return;
+                };
+                match usize::try_from(slot).ok().filter(|&slot| slot < HOTBAR) {
+                    Some(slot) => player.held_slot = slot,
+                    None => println!("{} tried to set an invalid carried item", player.name),
+                }
+            }
+            Action::Entity(code) => {
+                if let Some(player) = self.players.get_mut(&session) {
+                    match code {
+                        1 => player.sneaking = true,
+                        2 => player.sneaking = false,
+                        _ => {}
+                    }
+                }
+            }
+            Action::Creative { slot, stack } => {
+                // Vanilla: only in creative, window slots 1..=44, a stack of
+                // 1..=64 with a damage of at least 0. Only the hotbar is
+                // kept: it is what placing uses.
+                if !self.options.creative {
+                    return;
+                }
+                let valid = stack
+                    .as_ref()
+                    .is_none_or(|stack| stack.damage >= 0 && (1..=64).contains(&stack.count));
+                if !(1..36 + HOTBAR as i16).contains(&slot) || !valid {
+                    return;
+                }
+                if let Some(player) = self.players.get_mut(&session)
+                    && slot >= 36
+                {
+                    player.hotbar[(slot - 36) as usize] = stack;
+                }
+            }
+        }
+    }
+
+    /// The player, placed and with the column of `(x, z)` on its client.
+    fn actor(&self, session: SessionId, x: i32, z: i32) -> Option<(&Player, &Mover)> {
+        let player = self.players.get(&session)?;
+        let mover = player.mover.as_ref()?;
+        player
+            .client
+            .has((x.div_euclid(16), z.div_euclid(16)))
+            .then_some((player, mover))
+    }
+
+    /// C→S Player Digging, as vanilla's `processPlayerDigging` and
+    /// `ItemInWorldManager`.
+    fn dig(&mut self, session: SessionId, digging: Digging) {
+        let Digging {
+            status,
+            x,
+            y,
+            z,
+            face,
+        } = digging;
+        if !matches!(status, 0..=2) {
+            return; // drop item, release use: no items yet
+        }
+        let tick = self.tick;
+        let creative = self.options.creative;
+        let Some((_, mover)) = self.actor(session, x, z) else {
+            return;
+        };
+        let (dx, dy, dz) = (
+            mover.x - (f64::from(x) + 0.5),
+            mover.y - (f64::from(y) + 0.5) + 1.5,
+            mover.z - (f64::from(z) + 0.5),
+        );
+        if dx * dx + dy * dy + dz * dz > DIG_REACH_SQ {
+            return;
+        }
+        let speed = self.dig_speed(session, x, y, z);
+        let Some(player) = self.players.get_mut(&session) else {
+            return;
+        };
+        match status {
+            0 if creative => {
+                if !self.extinguish(session, x, y, z, face) {
+                    self.harvest(session, x, y, z);
+                    // Vanilla answers a creative break at once.
+                    self.tell(session, x, y, z);
+                }
+            }
+            0 => {
+                self.extinguish(session, x, y, z, face);
+                let solid = self.block_at(x, y, z).is_some_and(|(id, _)| id != 0);
+                if solid && speed >= 1.0 {
+                    self.harvest(session, x, y, z);
+                } else if let Some(player) = self.players.get_mut(&session) {
+                    player.dig = Some(Dig {
+                        at: (x, y, z),
+                        tick,
+                    });
+                }
+            }
+            2 => {
+                if let Some(dig) = player.dig.filter(|dig| dig.at == (x, y, z)) {
+                    let solid = self.block_at(x, y, z).is_some_and(|(id, _)| id != 0);
+                    if solid {
+                        let done = speed * (tick - dig.tick + 1) as f32;
+                        if done >= EARLY_FINISH {
+                            self.harvest(session, x, y, z);
+                        } else if let Some(player) = self.players.get_mut(&session)
+                            && player.finishing.is_none()
+                        {
+                            player.finishing = Some(dig);
+                        }
+                    }
+                }
+                if self.block_at(x, y, z).is_some_and(|(id, _)| id != 0) {
+                    self.tell(session, x, y, z);
+                }
+            }
+            _ => {
+                if self.block_at(x, y, z).is_some_and(|(id, _)| id != 0) {
+                    self.tell(session, x, y, z);
+                }
+            }
+        }
+    }
+
+    /// Vanilla's `updateBlockRemoving`: a dig finished early breaks the
+    /// block once the full time has passed.
+    fn finish_dig(&mut self, session: SessionId) {
+        let Some(dig) = self
+            .players
+            .get(&session)
+            .and_then(|player| player.finishing)
+        else {
+            return;
+        };
+        let (x, y, z) = dig.at;
+        let solid = self.block_at(x, y, z).is_some_and(|(id, _)| id != 0);
+        let done = self.dig_speed(session, x, y, z) * (self.tick - dig.tick + 1) as f32;
+        if !solid || done >= 1.0 {
+            if let Some(player) = self.players.get_mut(&session) {
+                player.finishing = None;
+            }
+            if solid {
+                self.harvest(session, x, y, z);
+            }
+        }
+    }
+
+    /// Share of the block broken per tick by this player's empty hand.
+    fn dig_speed(&self, session: SessionId, x: i32, y: i32, z: i32) -> f32 {
+        let Some(mover) = self.players.get(&session).and_then(|p| p.mover.as_ref()) else {
+            return 0.0;
+        };
+        let Some(info) = self.block_at(x, y, z).and_then(|(id, _)| blocks::info(id)) else {
+            return 0.0; // unknown (mod) blocks are not broken by hand
+        };
+        let eyes = (mover.y + 1.62).floor() as i32;
+        let eyes_in_water = matches!(
+            self.block_at(mover.x.floor() as i32, eyes, mover.z.floor() as i32),
+            Some((8 | 9, _))
+        );
+        interact::hand_dig_speed(info, mover.on_ground(), eyes_in_water)
+    }
+
+    /// Vanilla's `extinguishFire`: fire on the clicked face goes out.
+    fn extinguish(&mut self, session: SessionId, x: i32, y: i32, z: i32, face: u8) -> bool {
+        let (fx, fy, fz) = interact::offset(x, y, z, face);
+        if self.block_at(fx, fy, fz).map(|(id, _)| id) != Some(51) {
+            return false;
+        }
+        self.effect_to_others(session, 1004, fx, fy, fz, 0);
+        self.set_block(fx, fy, fz, 0, 0);
+        true
+    }
+
+    /// The player breaks a block (`tryHarvestBlock`). Nothing drops: there
+    /// are no item entities yet.
+    fn harvest(&mut self, session: SessionId, x: i32, y: i32, z: i32) {
+        let Some((id, meta)) = self.block_at(x, y, z) else {
+            return;
+        };
+        if id != 0 {
+            let data = i32::from(id) | i32::from(meta) << 12;
+            self.effect_to_others(session, EFFECT_BLOCK_BREAK, x, y, z, data);
+            self.set_block(x, y, z, 0, 0);
+        }
+    }
+
+    /// C→S Player Block Placement, as vanilla's `processPlayerBlockPlacement`.
+    fn place(&mut self, session: SessionId, placement: Placement) {
+        let Placement {
+            x, y, z, direction, ..
+        } = placement;
+        if direction == 255 {
+            return; // using the item in the air: no usable items yet
+        }
+        let Some(player) = self.players.get(&session) else {
+            return;
+        };
+        let Some(mover) = &player.mover else {
+            return;
+        };
+        // Vanilla refuses building above the limit with a chat message.
+        let too_high = y >= 255 && (direction == 1 || y >= 256);
+        let (dx, dy, dz) = (
+            mover.x - (f64::from(x) + 0.5),
+            mover.y - (f64::from(y) + 0.5),
+            mover.z - (f64::from(z) + 0.5),
+        );
+        let in_reach = dx * dx + dy * dy + dz * dz < PLACE_REACH_SQ;
+        if !too_high && in_reach && !mover.awaiting_confirmation() {
+            self.use_on_block(session, x, y, z, direction);
+        }
+        // The client predicted the result: both blocks go back to it.
+        self.tell(session, x, y, z);
+        let (ax, ay, az) = interact::offset(x, y, z, direction);
+        self.tell(session, ax, ay, az);
+    }
+
+    /// `activateBlockOrUseItem` with `ItemBlock.onItemUse`.
+    fn use_on_block(&mut self, session: SessionId, x: i32, y: i32, z: i32, mut face: u8) {
+        let Some((clicked, clicked_meta)) = self.block_at(x, y, z) else {
+            return;
+        };
+        let Some((player, _)) = self.actor(session, x, z) else {
+            return;
+        };
+        let held = player.hotbar[player.held_slot].clone();
+        if (!player.sneaking || held.is_none()) && interact::activates(clicked, clicked_meta) {
+            return; // vanilla opens or toggles it; there are no windows yet
+        }
+        let Some(held) = held else {
+            return;
+        };
+        let (tx, ty, tz) = if interact::places_into(clicked, clicked_meta) {
+            if clicked == 78 {
+                face = 1;
+            }
+            (x, y, z)
+        } else {
+            interact::offset(x, y, z, face)
+        };
+        let Some((id, meta)) = interact::placed_block(held.id, held.damage, face) else {
+            return; // items the server cannot place yet
+        };
+        if held.count == 0 || !(0..256).contains(&ty) {
+            return;
+        }
+        if ty == 255 && blocks::info(id).is_some_and(|info| info.solid) {
+            return;
+        }
+        if self.actor(session, tx, tz).is_none() {
+            return;
+        }
+        let Some((target, _)) = self.block_at(tx, ty, tz) else {
+            return;
+        };
+        if !interact::replaceable(target) {
+            return;
+        }
+        // Another player in the way (the placer is not checked).
+        let blocked = self.players.iter().any(|(other, player)| {
+            *other != session
+                && player.mover.as_ref().is_some_and(|mover| {
+                    let (x0, z0) = (mover.x - 0.3, mover.z - 0.3);
+                    x0 < f64::from(tx + 1)
+                        && x0 + 0.6 > f64::from(tx)
+                        && mover.y < f64::from(ty + 1)
+                        && mover.y + 1.8 > f64::from(ty)
+                        && z0 < f64::from(tz + 1)
+                        && z0 + 0.6 > f64::from(tz)
+                })
+        });
+        if !blocked {
+            self.set_block(tx, ty, tz, id, meta);
+        }
+    }
+
+    /// Block ID and metadata where the chunk is loaded.
+    fn block_at(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+        if !(0..256).contains(&y) {
+            return None;
+        }
+        match self
+            .loader
+            .state(overworld(x.div_euclid(16), z.div_euclid(16)))
+        {
+            Some(ChunkState::Ready(chunk)) => chunk
+                .block(x.rem_euclid(16), y, z.rem_euclid(16))
+                .map(|block| (block.id, block.meta)),
+            _ => None,
+        }
+    }
+
+    /// Stored (sky, block) light; above the world full sky, where nothing
+    /// is loaded none.
+    fn light_at(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
+        if y >= 256 {
+            return (15, 0);
+        }
+        if y < 0 {
+            return (0, 0);
+        }
+        match self
+            .loader
+            .state(overworld(x.div_euclid(16), z.div_euclid(16)))
+        {
+            Some(ChunkState::Ready(chunk)) => chunk
+                .block(x.rem_euclid(16), y, z.rem_euclid(16))
+                .map_or((0, 0), |block| (block.sky_light, block.block_light)),
+            _ => (0, 0),
+        }
+    }
+
+    /// Changes a loaded block, updates the column's height map and light,
+    /// marks the chunk for saving and queues the change to every client
+    /// that has the column.
+    fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> bool {
+        let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
+        let (lx, lz) = (x.rem_euclid(16), z.rem_euclid(16));
+        let Some(chunk) = self.loader.chunk_mut(overworld(cx, cz)) else {
+            return false;
+        };
+        if chunk.block(lx, y, lz).map(|b| (b.id, b.meta)) == Some((id, meta)) {
+            return false;
+        }
+        if chunk.set_block(lx, y, lz, id, meta).is_none() {
+            return false;
+        }
+        let (old, new) = chunk
+            .update_height(lx, lz, blocks::opacity)
+            .expect("local coordinates");
+        // Sky light of the column: open to the sky above the new height;
+        // cells newly in shade, and the changed cell, take it from their
+        // neighbours, top down.
+        for cell in new..old {
+            chunk.set_light(
+                lx,
+                cell,
+                lz,
+                15,
+                chunk.block(lx, cell, lz).map_or(0, |b| b.block_light),
+            );
+        }
+        let mut cells: Vec<i32> = (old..new).rev().collect();
+        if !cells.contains(&y) {
+            cells.push(y);
+        }
+        for cell in cells {
+            self.relight(x, cell, z, new);
+        }
+        self.dirty.insert((cx, cz));
+        for player in self.players.values_mut() {
+            if player.client.may_have((cx, cz)) && !player.changed.contains(&(x, y, z)) {
+                player.changed.push((x, y, z));
+            }
+        }
+        true
+    }
+
+    /// Light of one block from its own opacity and emission and its six
+    /// neighbours, one step (vanilla's `computeLightValue`). Light is not
+    /// spread further: full propagation is D13.
+    fn relight(&mut self, x: i32, y: i32, z: i32, height: i32) {
+        let Some((id, _)) = self.block_at(x, y, z) else {
+            return;
+        };
+        let opacity = blocks::opacity(id).max(1);
+        let emits = blocks::light(id);
+        let neighbours = [
+            (x - 1, y, z),
+            (x + 1, y, z),
+            (x, y - 1, z),
+            (x, y + 1, z),
+            (x, y, z - 1),
+            (x, y, z + 1),
+        ]
+        .map(|(nx, ny, nz)| self.light_at(nx, ny, nz));
+        let brightest = |pick: fn(&(u8, u8)) -> u8| neighbours.iter().map(pick).max().unwrap_or(0);
+        let (sky, block) = if opacity >= 15 {
+            (0, emits)
+        } else {
+            (
+                brightest(|light| light.0).saturating_sub(opacity),
+                emits.max(brightest(|light| light.1).saturating_sub(opacity)),
+            )
+        };
+        let sky = if y >= height { 15 } else { sky };
+        if let Some(chunk) = self
+            .loader
+            .chunk_mut(overworld(x.div_euclid(16), z.div_euclid(16)))
+        {
+            chunk.set_light(x.rem_euclid(16), y, z.rem_euclid(16), sky, block);
+        }
+    }
+
+    /// Sends this player the block as the server has it.
+    fn tell(&mut self, session: SessionId, x: i32, y: i32, z: i32) {
+        if let Some(player) = self.players.get_mut(&session)
+            && (0..256).contains(&y)
+            && !player.changed.contains(&(x, y, z))
+        {
+            player.changed.push((x, y, z));
+        }
+    }
+
+    /// Vanilla's `playAuxSFXAtEntity`: an effect for the other players
+    /// within 64 blocks. A full queue skips it (sound and particles only).
+    fn effect_to_others(&self, session: SessionId, effect: i32, x: i32, y: i32, z: i32, data: i32) {
+        let column = (x.div_euclid(16), z.div_euclid(16));
+        let frame = packets::encode_effect(effect, x, y, z, data);
+        for (other, player) in &self.players {
+            let Some(mover) = &player.mover else {
+                continue;
+            };
+            let (dx, dy, dz) = (
+                f64::from(x) - mover.x,
+                f64::from(y) - mover.y,
+                f64::from(z) - mover.z,
+            );
+            if *other != session
+                && player.client.may_have(column)
+                && dx * dx + dy * dy + dz * dz < 64.0 * 64.0
+            {
+                let _ = player.outbox.try_send(Outgoing::Frames(frame.clone()));
+            }
+        }
+    }
+
+    /// Sends the blocks queued for this client, as they are now: one Block
+    /// Change for a single block of a column, else one Multi Block Change
+    /// (vanilla's `PlayerInstance` at the end of a tick). A full queue
+    /// keeps them for the next tick.
+    fn flush_changes(&mut self, session: SessionId) {
+        let Some(player) = self.players.get(&session) else {
+            return;
+        };
+        if player.changed.is_empty() {
+            return;
+        }
+        let mut columns: Vec<ColumnChanges> = Vec::new();
+        for &(x, y, z) in &player.changed {
+            let column = (x.div_euclid(16), z.div_euclid(16));
+            if !player.client.may_have(column) {
+                continue; // unloaded on the client meanwhile
+            }
+            match columns.iter_mut().find(|(c, _)| *c == column) {
+                Some((_, blocks)) => blocks.push((x, y, z)),
+                None => columns.push((column, vec![(x, y, z)])),
+            }
+        }
+        let mut frames = Vec::new();
+        for ((cx, cz), positions) in columns {
+            let records: Vec<BlockRecord> = positions
+                .iter()
+                .filter_map(|&(x, y, z)| {
+                    let (id, meta) = self.block_at(x, y, z)?;
+                    Some(BlockRecord {
+                        x: x.rem_euclid(16) as u8,
+                        y: y as u8,
+                        z: z.rem_euclid(16) as u8,
+                        id,
+                        meta,
+                    })
+                })
+                .collect();
+            match records.as_slice() {
+                [] => {}
+                [one] => frames.extend(packets::encode_block_change(
+                    cx * 16 + i32::from(one.x),
+                    i32::from(one.y),
+                    cz * 16 + i32::from(one.z),
+                    one.id,
+                    one.meta,
+                )),
+                many => frames.extend(packets::encode_multi_block_change(cx, cz, many)),
+            }
+        }
+        let player = self.players.get_mut(&session).expect("checked above");
+        if frames.is_empty() {
+            player.changed.clear();
+            return;
+        }
+        match player.outbox.try_send(Outgoing::Frames(frames)) {
+            Ok(()) => player.changed.clear(),
+            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Closed(_)) => player.changed.clear(),
+        }
+    }
+
     /// Console commands besides `stop`. `tp <player> <x> <y> <z>` follows
     /// vanilla: `~` is relative, a number without a decimal point is the
     /// block centre (+0.5, on every axis).
@@ -729,6 +1422,33 @@ impl Game {
                 self.recentre(session, false);
             }
             ["tp", ..] => println!("Usage: /tp [target player] <x> <y> <z>"),
+            ["setblock", x, y, z, block, rest @ ..] if rest.len() <= 1 => {
+                // Vanilla: `setblock <x> <y> <z> <block> [data]`, the block
+                // by name (or ID), absolute or `~` from the world origin.
+                let parse = |text: &str| coordinate(0.0, text).map(|v| v.floor() as i32);
+                let id = blocks::id_by_name(block).or_else(|| block.parse().ok());
+                let meta = rest
+                    .first()
+                    .map_or(Some(0), |m| m.parse::<u8>().ok().filter(|m| *m < 16));
+                let (Some(x), Some(y), Some(z), Some(id), Some(meta)) =
+                    (parse(x), parse(y), parse(z), id, meta)
+                else {
+                    println!("Usage: /setblock <x> <y> <z> <TileName> [dataValue]");
+                    return;
+                };
+                if self.block_at(x, y, z).is_none() {
+                    println!("Cannot place block outside of the world");
+                } else if self.set_block(x, y, z, id, meta) {
+                    println!("Block placed");
+                } else {
+                    println!("The block couldn't be placed");
+                }
+            }
+            ["save-all"] => {
+                println!("Saving...");
+                self.save(true);
+                println!("Saved the world");
+            }
             _ => println!("Unknown command. Try /help for a list of commands"),
         }
     }
@@ -910,7 +1630,9 @@ mod tests {
             view_distance: 1,
             spawn_protection: 0,
             creative: false,
+            adventure: false,
             allow_flight: false,
+            world_dir: dir.clone(),
         };
         let (requests, receiver) = std::sync::mpsc::channel();
         let mut game = Game::new(loader, level, options, receiver);
@@ -921,6 +1643,7 @@ mod tests {
             .send(WorldRequest::Join {
                 session,
                 name: "Alex".into(),
+                uuid: joined.uuid.clone(),
                 outbox: joined.sender.clone(),
                 position: joined.position_sender.clone(),
                 kick: Arc::clone(&joined.kick),
@@ -946,6 +1669,7 @@ mod tests {
                     Outgoing::Unload(columns) => {
                         log.extend(columns.iter().map(|u| format!("unload {:?}", (u.x, u.z))));
                     }
+                    Outgoing::Frames(_) => {}
                 }
             }
         };

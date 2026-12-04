@@ -201,7 +201,9 @@ fn run(options: Options) -> io::Result<()> {
             view_distance: options.view_distance,
             spawn_protection: options.spawn_protection,
             creative: options.game_mode == GameMode::Creative,
+            adventure: options.game_mode == GameMode::Adventure,
             allow_flight: options.allow_flight,
+            world_dir: world_path.clone(),
         },
         world_rx,
     );
@@ -239,6 +241,10 @@ fn run(options: Options) -> io::Result<()> {
         })?;
 
     let tick_result = run_ticks(shutdown_rx, || game.tick(CHUNK_PUBLISH_BUDGET));
+
+    // Vanilla saves the players and the world before it stops (D10).
+    println!("Saving worlds");
+    game.save(true);
 
     // Vanilla tells every player "Server closed" before it exits.
     let _ = stop.send(true);

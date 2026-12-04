@@ -211,6 +211,16 @@ class Vanilla:
             time.sleep(0.1)
         raise TimeoutError(f"vanilla did not log {needle!r}")
 
+    def wait_log_after(self, needle, start, timeout=120):
+        """Like wait_log, for lines logged after index `start`."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for line in self.log[start:]:
+                if needle in line:
+                    return line
+            time.sleep(0.1)
+        raise TimeoutError(f"vanilla did not log {needle!r}")
+
     def command(self, line):
         self.trace.add("console", command=line)
         self.proc.stdin.write(line + "\n")
@@ -379,7 +389,7 @@ class Ferrite:
 class Client:
     """A protocol-5 connection that records what the server sends."""
 
-    def __init__(self, port, name):
+    def __init__(self, port, name, watch=()):
         self.sock = socket.create_connection(("127.0.0.1", port))
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.lock = threading.Lock()
@@ -387,6 +397,9 @@ class Client:
         self.teleports = []  # (time, (x, feet y, z))
         self.unloads = []
         self.disconnect = None
+        # Play packets with these IDs are kept as (time, id, payload).
+        self.watch = set(watch)
+        self.frames = []
         handshake = varint(5) + string("127.0.0.1") + struct.pack(">H", port) + varint(2)
         self.send(frame(0x00, handshake) + frame(0x00, string(name)))
         threading.Thread(target=self._read, daemon=True).start()
@@ -413,6 +426,8 @@ class Client:
                         state = "play"
                     continue
                 now = time.monotonic() - self.started
+                if packet_id in self.watch:
+                    self.frames.append((now, packet_id, payload))
                 if packet_id == 0x00:
                     self.send(frame(0x00, payload))
                 elif packet_id == S2C_POSITION:

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,15 @@ struct Request {
     id: u64,
 }
 
+/// Work for the I/O thread, done in the order it was queued: a chunk
+/// written before it is read again is read as written (D10).
+enum Job {
+    Read(Request),
+    Write(ChunkKey, Arc<Chunk>),
+    /// Answered once every job before it is done.
+    Flush(Sender<()>),
+}
+
 struct Completion {
     request: Request,
     result: io::Result<Option<Chunk>>,
@@ -53,7 +62,7 @@ struct Entry {
 }
 
 pub struct ChunkLoader {
-    requests: SyncSender<Request>,
+    jobs: Sender<Job>,
     completions: Receiver<Completion>,
     entries: HashMap<ChunkKey, Entry>,
     capacity: usize,
@@ -66,14 +75,27 @@ pub struct ChunkLoader {
 
 impl ChunkLoader {
     pub fn new(world: WorldReader, capacity: usize) -> io::Result<Self> {
-        Self::with_reader(capacity, move |key| {
-            world.read_chunk(key.dimension, key.x, key.z)
-        })
+        let world = Arc::new(world);
+        let writer = Arc::clone(&world);
+        Self::with_io(
+            capacity,
+            move |key| world.read_chunk(key.dimension, key.x, key.z),
+            move |key, chunk| writer.write_chunk(key.dimension, key.x, key.z, chunk),
+        )
     }
 
+    #[cfg(test)]
     fn with_reader(
         capacity: usize,
+        read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::with_io(capacity, read, |_, _| Ok(()))
+    }
+
+    fn with_io(
+        capacity: usize,
         mut read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
+        mut write: impl FnMut(ChunkKey, &Chunk) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         if capacity == 0 {
             return Err(io::Error::new(
@@ -82,23 +104,40 @@ impl ChunkLoader {
             ));
         }
 
-        let (requests, jobs) = mpsc::sync_channel::<Request>(capacity);
-        // Every completion still counts against capacity until publish_ready drains it.
+        // Reads are limited by `outstanding`: every completion still counts
+        // against capacity until publish_ready drains it. Writes are not
+        // limited; they must never be dropped.
+        let (jobs, queue) = mpsc::channel::<Job>();
         let (completed, completions) = mpsc::channel();
 
         thread::Builder::new()
-            .name("ferrite-chunk-reader".into())
+            .name("ferrite-chunk-io".into())
             .spawn(move || {
-                for request in jobs {
-                    let result = read(request.key);
-                    if completed.send(Completion { request, result }).is_err() {
-                        break;
+                for job in queue {
+                    match job {
+                        Job::Read(request) => {
+                            let result = read(request.key);
+                            if completed.send(Completion { request, result }).is_err() {
+                                break;
+                            }
+                        }
+                        Job::Write(key, chunk) => {
+                            if let Err(error) = write(key, &chunk) {
+                                eprintln!(
+                                    "ferrite-server: saving chunk ({}, {}) failed: {error}",
+                                    key.x, key.z
+                                );
+                            }
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             })?;
 
         Ok(Self {
-            requests,
+            jobs,
             completions,
             entries: HashMap::new(),
             capacity,
@@ -131,29 +170,55 @@ impl ChunkLoader {
         }
 
         let id = self.next_id;
-        match self.requests.try_send(Request { key, id }) {
-            Ok(()) => {
-                self.next_id += 1;
-                self.outstanding += 1;
-                self.entries.insert(
-                    key,
-                    Entry {
-                        request_id: id,
-                        state: ChunkState::Loading,
-                    },
-                );
-                Ok(RequestStatus::Queued)
-            }
-            Err(TrySendError::Full(_)) => Ok(RequestStatus::QueueFull),
-            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "chunk reader stopped",
-            )),
-        }
+        self.jobs
+            .send(Job::Read(Request { key, id }))
+            .map_err(|_| stopped())?;
+        self.next_id += 1;
+        self.outstanding += 1;
+        self.entries.insert(
+            key,
+            Entry {
+                request_id: id,
+                state: ChunkState::Loading,
+            },
+        );
+        Ok(RequestStatus::Queued)
     }
 
     pub fn state(&self, key: ChunkKey) -> Option<&ChunkState> {
         self.entries.get(&key).map(|entry| &entry.state)
+    }
+
+    /// The loaded chunk, to change. A copy still on its way to a player
+    /// keeps the old contents (copy on write).
+    pub fn chunk_mut(&mut self, key: ChunkKey) -> Option<&mut Chunk> {
+        match self.entries.get_mut(&key) {
+            Some(Entry {
+                state: ChunkState::Ready(chunk),
+                ..
+            }) => Some(Arc::make_mut(chunk)),
+            _ => None,
+        }
+    }
+
+    /// Queues the loaded chunk to be written to its region file. Reads
+    /// queued later see it.
+    pub fn save(&mut self, key: ChunkKey) -> io::Result<bool> {
+        let Some(ChunkState::Ready(chunk)) = self.state(key) else {
+            return Ok(false);
+        };
+        let chunk = Arc::clone(chunk);
+        self.jobs
+            .send(Job::Write(key, chunk))
+            .map_err(|_| stopped())?;
+        Ok(true)
+    }
+
+    /// Waits until every queued read and write is done.
+    pub fn flush(&self) -> io::Result<()> {
+        let (done, wait) = mpsc::channel();
+        self.jobs.send(Job::Flush(done)).map_err(|_| stopped())?;
+        wait.recv().map_err(|_| stopped())
     }
 
     pub fn unload(&mut self, key: ChunkKey) {
@@ -196,6 +261,10 @@ impl ChunkLoader {
     }
 }
 
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "chunk I/O thread stopped")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +290,8 @@ mod tests {
             dimension: key.dimension,
             terrain_populated: true,
             light_populated: true,
+            level_rest: Default::default(),
+            root_rest: Default::default(),
         }
     }
 
