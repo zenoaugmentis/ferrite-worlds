@@ -12,17 +12,27 @@ pub const PLACE_REACH_SQ: f64 = 64.0;
 /// A finished dig is accepted early down to 70 % of the work.
 pub const EARLY_FINISH: f32 = 0.7;
 
-/// Block hit by a face: 0 down, 1 up, 2 north (−z), 3 south, 4 west (−x), 5 east.
-pub fn offset(x: i32, y: i32, z: i32, face: u8) -> (i32, i32, i32) {
-    match face {
-        0 => (x, y - 1, z),
-        1 => (x, y + 1, z),
-        2 => (x, y, z - 1),
-        3 => (x, y, z + 1),
-        4 => (x - 1, y, z),
-        5 => (x + 1, y, z),
+/// Vanilla keeps blocks within ±30 000 000 on x and z (`World.setBlock`).
+pub const WORLD_LIMIT: i32 = 30_000_000;
+
+/// Whether a block position from a packet can name a block at all.
+pub fn in_world(x: i32, z: i32) -> bool {
+    (-WORLD_LIMIT..WORLD_LIMIT).contains(&x) && (-WORLD_LIMIT..WORLD_LIMIT).contains(&z)
+}
+
+/// Block hit by a face: 0 down, 1 up, 2 north (−z), 3 south, 4 west (−x), 5 east;
+/// other faces name the block itself. `None` past the `i32` range: the
+/// coordinates come from the client.
+pub fn offset(x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i32)> {
+    Some(match face {
+        0 => (x, y.checked_sub(1)?, z),
+        1 => (x, y.checked_add(1)?, z),
+        2 => (x, y, z.checked_sub(1)?),
+        3 => (x, y, z.checked_add(1)?),
+        4 => (x.checked_sub(1)?, y, z),
+        5 => (x.checked_add(1)?, y, z),
         _ => (x, y, z),
-    }
+    })
 }
 
 /// Share of a block broken per tick by an empty hand
@@ -140,7 +150,15 @@ mod tests {
         assert_eq!(placed_block(12, 0, 1), None); // sand falls
         assert_eq!(placed_block(54, 0, 1), None); // chest: tile entity
         assert_eq!(placed_block(280, 0, 1), None); // stick
-        assert_eq!(offset(0, 4, 0, 5), (1, 4, 0));
+        assert_eq!(offset(0, 4, 0, 5), Some((1, 4, 0)));
+        assert_eq!(offset(i32::MAX, 4, 0, 5), None);
+        assert_eq!(offset(0, i32::MIN, 0, 0), None);
+        assert_eq!(offset(0, 4, i32::MIN, 2), None);
+        assert_eq!(
+            offset(i32::MAX, 4, i32::MAX, 0),
+            Some((i32::MAX, 3, i32::MAX))
+        );
+        assert!(in_world(29_999_999, -30_000_000) && !in_world(30_000_000, 0));
         assert!(activates(58, 0) && !activates(71, 0) && !activates(84, 0));
         assert!(replaceable(31) && replaceable(8) && !replaceable(1));
         assert!(places_into(31, 1) && places_into(78, 0) && !places_into(78, 1));

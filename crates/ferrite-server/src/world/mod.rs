@@ -264,10 +264,20 @@ impl Chunk {
     /// stores it: a missing section is created (lit by the sky in the
     /// Overworld), IDs above 255 get an Add array. Light and the height
     /// map are the caller's (see [`Chunk::set_light`], [`Chunk::update_height`]).
+    ///
+    /// A new ID removes the tile entity of an old block that has one
+    /// (`isBlockContainer`, or an ID vanilla does not know: a mod's block
+    /// may have one), as vanilla's `removeTileEntity`; a metadata change
+    /// keeps it.
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> Option<()> {
         let column = column_index(x, z)?;
         if !(0..256).contains(&y) || id > 4095 || meta > 15 {
             return None;
+        }
+        if self.block(x, y, z).is_some_and(|old| {
+            old.id != id && blocks::info(old.id).is_none_or(|info| info.container)
+        }) {
+            self.remove_tile_entity(x, y, z);
         }
         let has_sky = self.dimension.has_sky();
         let section = self.sections[(y / 16) as usize].get_or_insert_with(|| Section {
@@ -290,6 +300,40 @@ impl Chunk {
         }
         set_nibble(&mut section.data, index, meta);
         Some(())
+    }
+
+    /// Drops the `TileEntities` entries of one block (local coordinates).
+    /// Entries of other blocks, and every tag of them, stay as read.
+    fn remove_tile_entity(&mut self, x: i32, y: i32, z: i32) {
+        let position = |name: &str| match self.level_rest.get(name) {
+            Some(Value::Int(value)) => Some(*value),
+            _ => None,
+        };
+        let (Some(cx), Some(cz)) = (position("xPos"), position("zPos")) else {
+            return;
+        };
+        // Chunk positions on disk come from region files: far from overflow,
+        // but the file is not trusted.
+        let (Some(wx), Some(wz)) = (
+            cx.checked_mul(16).and_then(|v| v.checked_add(x)),
+            cz.checked_mul(16).and_then(|v| v.checked_add(z)),
+        ) else {
+            return;
+        };
+        let Some(Value::List(entries)) = self.level_rest.get_mut("TileEntities") else {
+            return;
+        };
+        let at = |entry: &Value| {
+            let Value::Compound(tags) = entry else {
+                return false;
+            };
+            let int = |name: &str| match tags.get(name) {
+                Some(Value::Int(value)) => Some(*value),
+                _ => None,
+            };
+            (int("x"), int("y"), int("z")) == (Some(wx), Some(y), Some(wz))
+        };
+        entries.retain(|entry| !at(entry));
     }
 
     /// Sets the stored light of a block (local coordinates). Sky light is
@@ -618,6 +662,54 @@ mod tests {
             ])),
         )]))
         .unwrap()
+    }
+
+    #[test]
+    fn replacing_a_block_drops_only_its_tile_entity() {
+        let tile = |id: &str, x: i32, y: i32, z: i32| {
+            Value::Compound(HashMap::from([
+                ("id".into(), Value::String(id.into())),
+                ("x".into(), Value::Int(x)),
+                ("y".into(), Value::Int(y)),
+                ("z".into(), Value::Int(z)),
+                ("Items".into(), Value::List(vec![])),
+                ("ForgeData".into(), Value::Int(7)),
+            ]))
+        };
+        let mut bytes_root: HashMap<String, Value> =
+            fastnbt::from_bytes(&chunk_nbt(vec![])).unwrap();
+        let Some(Value::Compound(level)) = bytes_root.get_mut("Level") else {
+            unreachable!()
+        };
+        // Chunk (3, −2): local (1, 4, 2) is world (49, 4, −30).
+        level.insert(
+            "TileEntities".into(),
+            Value::List(vec![
+                tile("Chest", 49, 4, -30),
+                tile("Chest", 50, 4, -30),
+                tile("Furnace", 49, 5, -30),
+            ]),
+        );
+        let bytes = fastnbt::to_bytes(&bytes_root).unwrap();
+        let mut chunk = Chunk::decode(&bytes, Dimension::Overworld, 3, -2).unwrap();
+        chunk.set_block(1, 4, 2, 54, 2).unwrap();
+        chunk.set_block(2, 4, 2, 54, 2).unwrap();
+        chunk.set_block(1, 5, 2, 61, 2).unwrap();
+        // Metadata only: the tile entity stays.
+        chunk.set_block(1, 5, 2, 61, 3).unwrap();
+        chunk.set_block(1, 4, 2, 0, 0).unwrap(); // the chest is broken
+
+        let root: HashMap<String, Value> = fastnbt::from_bytes(&chunk.encode().unwrap()).unwrap();
+        let Some(Value::Compound(level)) = root.get("Level") else {
+            panic!("no Level")
+        };
+        let Some(Value::List(tiles)) = level.get("TileEntities") else {
+            panic!("no TileEntities")
+        };
+        assert_eq!(
+            tiles,
+            &vec![tile("Chest", 50, 4, -30), tile("Furnace", 49, 5, -30)]
+        );
     }
 
     #[test]

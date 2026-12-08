@@ -375,6 +375,12 @@ impl Game {
             }
         }
         self.loader.publish_ready(publish_budget);
+        // Failed writes stay unsaved in the loader and are retried by the
+        // next save; report them as they come.
+        for failure in self.loader.poll_writes() {
+            let ChunkKey { x, z, .. } = failure.key;
+            println!("Saving chunk ({x}, {z}) failed: {}", failure.error);
+        }
         let sessions: Vec<SessionId> = self.players.keys().copied().collect();
         for session in sessions {
             self.advance(session);
@@ -386,36 +392,65 @@ impl Game {
 
     /// Saves every player and every changed chunk, as vanilla's autosave
     /// and `save-all` do; with `wait`, until the chunks are on disk.
-    pub fn save(&mut self, wait: bool) {
+    /// Chunks whose last write failed are written again. With `wait`,
+    /// returns whether everything is on disk; without, whether queuing
+    /// went well (results come in later ticks).
+    pub fn save(&mut self, wait: bool) -> bool {
+        let mut ok = true;
         let sessions: Vec<SessionId> = self.players.keys().copied().collect();
         for session in sessions {
-            self.save_player(session);
+            ok &= self.save_player(session);
+        }
+        if let Err(error) = self.loader.retry_failed() {
+            println!("Saving chunks failed: {error}");
+            ok = false;
         }
         let mut dirty: Vec<(i32, i32)> = self.dirty.drain().collect();
         dirty.sort_unstable();
         for (x, z) in dirty {
             if let Err(error) = self.loader.save(overworld(x, z)) {
-                eprintln!("ferrite-server: saving chunk ({x}, {z}): {error}");
+                println!("Saving chunk ({x}, {z}) failed: {error}");
+                // Still changed: the next save tries again.
+                self.dirty.insert((x, z));
+                ok = false;
             }
         }
-        if wait && let Err(error) = self.loader.flush() {
-            eprintln!("ferrite-server: saving the world: {error}");
+        if wait {
+            match self.loader.flush() {
+                Ok(failures) => {
+                    for failure in &failures {
+                        let ChunkKey { x, z, .. } = failure.key;
+                        println!("Saving chunk ({x}, {z}) failed: {}", failure.error);
+                    }
+                    ok &= failures.is_empty();
+                }
+                Err(error) => {
+                    println!("Saving chunks failed: {error}");
+                    ok = false;
+                }
+            }
         }
+        ok
     }
 
-    fn save_player(&mut self, session: SessionId) {
+    /// Writes the player's file; `false` if that failed.
+    fn save_player(&mut self, session: SessionId) -> bool {
         let Some(player) = self.players.get_mut(&session) else {
-            return;
+            return true;
         };
         let Some(mover) = &player.mover else {
-            return; // never placed: nothing new to keep
+            return true; // never placed: nothing new to keep
         };
         player.data.pos = Some((mover.x, mover.y, mover.z));
         player.data.rotation = (mover.yaw, mover.pitch);
         player.data.on_ground = mover.on_ground();
         player.data.fall_distance = mover.fall_distance();
-        if let Err(error) = self.files.save(&player.uuid, &player.data) {
-            eprintln!("ferrite-server: saving {}: {error}", player.name);
+        match self.files.save(&player.uuid, &player.data) {
+            Ok(()) => true,
+            Err(error) => {
+                println!("Saving player {} failed: {error}", player.name);
+                false
+            }
         }
     }
 
@@ -521,7 +556,10 @@ impl Game {
                 if self.dirty.remove(&chunk)
                     && let Err(error) = self.loader.save(overworld(chunk.0, chunk.1))
                 {
-                    eprintln!("ferrite-server: saving chunk {chunk:?}: {error}");
+                    // The I/O thread is gone; keep the chunk in memory.
+                    println!("Saving chunk {chunk:?} failed: {error}");
+                    self.dirty.insert(chunk);
+                    return;
                 }
                 self.loader.unload(overworld(chunk.0, chunk.1));
             }
@@ -885,10 +923,11 @@ impl Game {
                 &Action::Place(Placement {
                     x, y, z, direction, ..
                 }) => {
-                    if direction != 255 {
+                    if direction != 255 && interact::in_world(x, z) {
                         self.tell(session, x, y, z);
-                        let (ax, ay, az) = interact::offset(x, y, z, direction);
-                        self.tell(session, ax, ay, az);
+                        if let Some((ax, ay, az)) = interact::offset(x, y, z, direction) {
+                            self.tell(session, ax, ay, az);
+                        }
                     }
                     return;
                 }
@@ -958,7 +997,7 @@ impl Game {
             z,
             face,
         } = digging;
-        if !matches!(status, 0..=2) {
+        if !matches!(status, 0..=2) || !interact::in_world(x, z) {
             return; // drop item, release use: no items yet
         }
         let tick = self.tick;
@@ -1065,7 +1104,9 @@ impl Game {
 
     /// Vanilla's `extinguishFire`: fire on the clicked face goes out.
     fn extinguish(&mut self, session: SessionId, x: i32, y: i32, z: i32, face: u8) -> bool {
-        let (fx, fy, fz) = interact::offset(x, y, z, face);
+        let Some((fx, fy, fz)) = interact::offset(x, y, z, face) else {
+            return false;
+        };
         if self.block_at(fx, fy, fz).map(|(id, _)| id) != Some(51) {
             return false;
         }
@@ -1095,6 +1136,9 @@ impl Game {
         if direction == 255 {
             return; // using the item in the air: no usable items yet
         }
+        if !interact::in_world(x, z) {
+            return; // no block there; nothing to tell back either
+        }
         let Some(player) = self.players.get(&session) else {
             return;
         };
@@ -1114,8 +1158,9 @@ impl Game {
         }
         // The client predicted the result: both blocks go back to it.
         self.tell(session, x, y, z);
-        let (ax, ay, az) = interact::offset(x, y, z, direction);
-        self.tell(session, ax, ay, az);
+        if let Some((ax, ay, az)) = interact::offset(x, y, z, direction) {
+            self.tell(session, ax, ay, az);
+        }
     }
 
     /// `activateBlockOrUseItem` with `ItemBlock.onItemUse`.
@@ -1139,7 +1184,10 @@ impl Game {
             }
             (x, y, z)
         } else {
-            interact::offset(x, y, z, face)
+            let Some(target) = interact::offset(x, y, z, face) else {
+                return;
+            };
+            target
         };
         let Some((id, meta)) = interact::placed_block(held.id, held.damage, face) else {
             return; // items the server cannot place yet
@@ -1268,15 +1316,9 @@ impl Game {
         };
         let opacity = blocks::opacity(id).max(1);
         let emits = blocks::light(id);
-        let neighbours = [
-            (x - 1, y, z),
-            (x + 1, y, z),
-            (x, y - 1, z),
-            (x, y + 1, z),
-            (x, y, z - 1),
-            (x, y, z + 1),
-        ]
-        .map(|(nx, ny, nz)| self.light_at(nx, ny, nz));
+        let neighbours = [0, 1, 2, 3, 4, 5].map(|face| {
+            interact::offset(x, y, z, face).map_or((0, 0), |(nx, ny, nz)| self.light_at(nx, ny, nz))
+        });
         let brightest = |pick: fn(&(u8, u8)) -> u8| neighbours.iter().map(pick).max().unwrap_or(0);
         let (sky, block) = if opacity >= 15 {
             (0, emits)
@@ -1446,8 +1488,11 @@ impl Game {
             }
             ["save-all"] => {
                 println!("Saving...");
-                self.save(true);
-                println!("Saved the world");
+                if self.save(true) {
+                    println!("Saved the world");
+                } else {
+                    println!("Saving failed: the changes are kept and saved again later");
+                }
             }
             _ => println!("Unknown command. Try /help for a list of commands"),
         }

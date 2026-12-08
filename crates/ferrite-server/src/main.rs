@@ -244,7 +244,9 @@ fn run(options: Options) -> io::Result<()> {
 
     // Vanilla saves the players and the world before it stops (D10).
     println!("Saving worlds");
-    game.save(true);
+    if !game.save(true) {
+        println!("Some changes could not be saved (see above)");
+    }
 
     // Vanilla tells every player "Server closed" before it exits.
     let _ = stop.send(true);

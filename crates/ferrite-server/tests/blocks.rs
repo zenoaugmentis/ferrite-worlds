@@ -30,6 +30,21 @@ const PLANKS: u16 = 5;
 /// Planks on the floor: one in chunk (0, 0), one across the border in (-1, 0).
 const NEAR: (i32, i32, i32) = (2, 4, 0);
 const ACROSS: (i32, i32, i32) = (-1, 4, 0);
+const CHEST: u16 = 54;
+/// Two chests side by side in chunk (0, 0), each with its tile entity.
+const BROKEN_CHEST: (i32, i32, i32) = (3, 4, 3);
+const KEPT_CHEST: (i32, i32, i32) = (4, 4, 3);
+
+fn chest_tile((x, y, z): (i32, i32, i32)) -> Value {
+    Value::Compound(HashMap::from([
+        ("id".into(), Value::String("Chest".into())),
+        ("x".into(), Value::Int(x)),
+        ("y".into(), Value::Int(y)),
+        ("z".into(), Value::Int(z)),
+        ("Items".into(), Value::List(vec![])),
+        ("ModTile".into(), Value::Int(x)),
+    ]))
+}
 
 fn chunk_nbt(x: i32, z: i32) -> Vec<u8> {
     let mut blocks = vec![0i8; 4096];
@@ -37,6 +52,13 @@ fn chunk_nbt(x: i32, z: i32) -> Vec<u8> {
     for (bx, by, bz) in [NEAR, ACROSS] {
         if (bx.div_euclid(16), bz.div_euclid(16)) == (x, z) {
             blocks[(by * 256 + bz.rem_euclid(16) * 16 + bx.rem_euclid(16)) as usize] = PLANKS as i8;
+        }
+    }
+    let mut tiles = Vec::new();
+    if (x, z) == (0, 0) {
+        for at @ (bx, by, bz) in [BROKEN_CHEST, KEPT_CHEST] {
+            blocks[(by * 256 + bz * 16 + bx) as usize] = CHEST as i8;
+            tiles.push(chest_tile(at));
         }
     }
     let mut sky = vec![0i8; 2048];
@@ -82,6 +104,7 @@ fn chunk_nbt(x: i32, z: i32) -> Vec<u8> {
                 ),
                 ("Sections".into(), Value::List(vec![section])),
                 ("Entities".into(), Value::List(vec![entity])),
+                ("TileEntities".into(), Value::List(tiles)),
                 (
                     "ModLevel".into(),
                     Value::Compound(HashMap::from([("energy".into(), Value::Long(-7))])),
@@ -388,6 +411,9 @@ fn changes_reach_both_clients_and_survive_restarts() {
     alex.send(BLOCK_PLACEMENT_ID, &place);
     alex.wait_for(NEAR, (PLANKS, 2), Duration::from_secs(2));
     bob.wait_for(NEAR, (PLANKS, 2), Duration::from_secs(2));
+    // A chest breaks at once in creative; its tile entity goes with it.
+    alex.dig(0, BROKEN_CHEST, 1);
+    bob.wait_for(BROKEN_CHEST, (0, 0), Duration::from_secs(2));
     drop((alex, bob));
     let (_, dir) = server.stop_keeping_world();
 
@@ -422,6 +448,11 @@ fn changes_reach_both_clients_and_survive_restarts() {
     );
     assert_eq!(level.get("LastUpdate"), Some(&Value::Long(1381)));
     assert!(matches!(level.get("Entities"), Some(Value::List(e)) if e.len() == 1));
+    // Only the broken chest's tile entity is gone; the other keeps all tags.
+    assert_eq!(
+        level.get("TileEntities"),
+        Some(&Value::List(vec![chest_tile(KEPT_CHEST)]))
+    );
     let Some(Value::IntArray(heights)) = level.get("HeightMap") else {
         panic!("no HeightMap")
     };
@@ -470,6 +501,52 @@ fn changes_reach_both_clients_and_survive_restarts() {
             Value::Double(2.5)
         ]))
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_save_is_reported_and_written_again() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let mut server = start(&dir, "1");
+    let (mut alex, _) = Bot::join(&server, "Alex");
+    alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    server.command("setblock 2 4 0 stone");
+    server.expect_log("Block placed");
+
+    // The region file turns into a directory: writing it fails everywhere.
+    let region = dir.join("region").join("r.0.0.mca");
+    let original = fs::read(&region).unwrap();
+    fs::remove_file(&region).unwrap();
+    fs::create_dir(&region).unwrap();
+    server.command("save-all");
+    server.expect_log("Saving chunk (0, 0) failed");
+    let line = server.expect_log("Saving");
+    assert!(line.starts_with("Saving failed"), "{line}");
+
+    // The disk is back; the next save writes the change, unchanged since.
+    fs::remove_dir(&region).unwrap();
+    fs::write(&region, original).unwrap();
+    server.command("save-all");
+    server.expect_log("Saved the world");
+    drop(alex);
+    let (log, dir) = server.stop_keeping_world();
+    assert!(!log.iter().any(|line| line.contains("failed")), "{log:?}");
+
+    let root = saved_chunk(&dir, 0, 0);
+    let Some(Value::Compound(level)) = root.get("Level") else {
+        panic!("no Level")
+    };
+    let Some(Value::List(sections)) = level.get("Sections") else {
+        panic!("no Sections")
+    };
+    let Value::Compound(section) = &sections[0] else {
+        panic!()
+    };
+    let Some(Value::ByteArray(blocks)) = section.get("Blocks") else {
+        panic!()
+    };
+    assert_eq!(blocks[4 * 256 + 2], 1); // stone
     let _ = fs::remove_dir_all(&dir);
 }
 
