@@ -207,6 +207,9 @@ fn run(options: Options) -> io::Result<()> {
     let level = world.level_info();
     let world_path = world.path().to_owned();
     let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?;
+    if options.metrics.is_some() {
+        chunks.collect_stats();
+    }
     if !options.chunk_delays.is_empty() {
         println!("Debug: delaying chunks {:?}", options.chunk_delays);
         chunks.set_delays(options.chunk_delays.clone());
@@ -230,6 +233,7 @@ fn run(options: Options) -> io::Result<()> {
             allow_flight: options.allow_flight,
             world_dir: world_path.clone(),
             io_threads: options.io_threads,
+            metrics: options.metrics.is_some(),
         },
         world_rx,
     );
@@ -274,11 +278,11 @@ fn run(options: Options) -> io::Result<()> {
         println!("Some changes could not be saved (see above)");
     }
     // D11: the session's measurements.
-    if let Some(path) = &options.metrics {
-        for line in game.metrics().summary() {
+    if let (Some(path), Some(metrics)) = (&options.metrics, game.metrics()) {
+        for line in metrics.summary() {
             println!("{line}");
         }
-        if let Err(error) = fs::write(path, game.metrics().json()) {
+        if let Err(error) = fs::write(path, metrics.json()) {
             println!("Writing metrics to {} failed: {error}", path.display());
         }
     }

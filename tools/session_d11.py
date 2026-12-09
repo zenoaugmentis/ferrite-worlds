@@ -13,6 +13,15 @@
    come back where it stopped, and the broken block must come as air in the
    chunk data.
 
+``RESULT: ok`` needs the whole session: every view complete (each column of
+the view square around the player, as vanilla sends it), every column the
+server must send on each walk arrived, every bot at the end of its route, no
+error in a walking thread, the dig seen by all, and on Ferrite the east bot
+inside the delayed column only once it came. Ferrite sends only chunks with
+``TerrainPopulated`` and ``LightPopulated`` (vanilla populates and lights the
+others first; Ferrite cannot before world generation, D12), so for Ferrite
+those are left out of the expected views; their count is in the result.
+
 What the clients see is measured the same way on both servers: time to the
 first position and to a full view, chunk lag on the walk (from the column
 coming into view distance of the bot to its arrival), the block change
@@ -39,11 +48,15 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import anvil_1710 as anvil  # noqa: E402
 import trace_d09 as d09  # noqa: E402
 
 VIEW = 4
 STEP = 0.2158          # blocks per tick when walking (vanilla, on the ground)
 TICK = 0.05
+RECENTRE = 8.0         # blocks before vanilla moves the view (and a new chunk)
+ENTER_SLACK = 0.25     # s: a move accepted as the delayed column is still in flight
+REJECTED = 0.25        # s: a move answered by a correction this soon was not kept
 DELAYED = (34, -34)    # on the east route; Ferrite only
 DELAY_MS = 20000
 DIG = (463, 3, -542)   # grass next to the start points
@@ -81,6 +94,67 @@ def percentiles(values):
         return values[min(len(values), max(1, k)) - 1]
     return {"count": len(values), "p50": rank(50), "p95": rank(95), "p99": rank(99),
             "max": values[-1]}
+
+
+def chunk_of(x, z):
+    """Vanilla's chunk of a position: ``(int) pos >> 4``, cut toward zero."""
+    return int(x) >> 4, int(z) >> 4
+
+
+def view_of(centre):
+    cx, cz = centre
+    return {(cx + i, cz + j) for i in range(-VIEW, VIEW + 1) for j in range(-VIEW, VIEW + 1)}
+
+
+def expected_view(at, sendable=None):
+    """The columns of the view around a position, (x, y, z) or (x, z); with
+    ``sendable``, only those."""
+    view = view_of(chunk_of(at[0], at[-1]))
+    return view if sendable is None else view & sendable
+
+
+def populated(world):
+    """Columns of a world populated and lit: what Ferrite sends."""
+    out = set()
+    for path in (Path(world) / "region").glob("r.*.*.mca"):
+        rx, rz = (int(part) for part in path.name.split(".")[1:3])
+        for index, blob in anvil.read_region(path.read_bytes()).items():
+            _, root = anvil.nbt_decode(blob.nbt)
+            level = root["Level"]
+            if all(level.get(name) is not None and level.get(name).value
+                   for name in ("TerrainPopulated", "LightPopulated")):
+                out.add((rx * 32 + index % 32, rz * 32 + index // 32))
+    return out
+
+
+def moved_view(managed, at):
+    """Where the server keeps the view after a move or a teleport to `at`
+    from `managed` (x, z): vanilla moves it only after 8 blocks into another
+    chunk."""
+    dx, dz = at[0] - managed[0], at[-1] - managed[1]
+    if dx * dx + dz * dz >= RECENTRE * RECENTRE and chunk_of(at[0], at[-1]) != chunk_of(*managed):
+        return at[0], at[-1]
+    return managed
+
+
+def required_columns(path, start, managed, sendable=None):
+    """{column: time} the server must send on a walk, by vanilla's rule
+    (``PlayerManager.updatePlayerPertinentChunks``): the view moves once the
+    player is 8 blocks from where it last moved and in another chunk. The
+    view at ``managed`` (x, z), where the walk starts, is already there."""
+    have = view_of(chunk_of(*managed))
+    out = {}
+    for t, x, z in path:
+        if t <= start:
+            continue
+        if moved_view(managed, (x, z)) != managed:
+            managed = (x, z)
+            for column in view_of(chunk_of(x, z)) - have:
+                out.setdefault(column, t)
+            have |= view_of(chunk_of(x, z))
+    if sendable is not None:
+        out = {c: t for c, t in out.items() if c in sendable}
+    return out
 
 
 def columns_of(packet_id, payload):
@@ -165,6 +239,12 @@ class Bot(d09.Client):
         at = self.teleports[-1][1]
         self.echo(at, on_ground=True)
         self.at = at
+        # The server adds the player to its view at the first position; a
+        # second one is a move like any other.
+        first = self.teleports[0][1]
+        self.managed = (first[0], first[2])
+        for _, later in self.teleports[1:]:
+            self.managed = moved_view(self.managed, later)
         return at, self.teleports[0][0]
 
     def follow_tp(self, mark, target, timeout=10):
@@ -213,16 +293,30 @@ class Bot(d09.Client):
             out += [(t, at, value) for at, value in block_changes(packet_id, payload)]
         return out
 
-    def wait_view(self, quiet=2.0, timeout=30):
-        """Waits until no column came for `quiet` seconds; the last arrival."""
+    def loaded(self):
+        """{column: time it was last loaded} of the columns the client has now."""
+        have = {}
+        for t, packet_id, payload in list(self.frames):
+            loaded, unloaded = columns_of(packet_id, payload)
+            for column in unloaded:
+                have.pop(column, None)
+            for column in loaded:
+                have[column] = t
+        return have
+
+    def wait_view(self, expected, timeout=30):
+        """Waits until the client has every expected column; the last arrival
+        among them."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            arrived, _ = self.columns()
-            last = max(arrived.values(), default=0.0)
-            if arrived and self.now() - last >= quiet:
-                return last, len(arrived)
-            time.sleep(0.1)
-        raise TimeoutError(f"{self.name}: view did not settle")
+        while True:
+            have = self.loaded()
+            missing = expected - have.keys()
+            if not missing:
+                return max((have[c] for c in expected), default=0.0)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{self.name}: {len(missing)} of {len(expected)} view "
+                                   f"columns did not come: {sorted(missing)[:10]}")
+            time.sleep(0.05)
 
     def walk(self, end, timeout=120):
         """Walks to `end` on a straight line; corrections are followed."""
@@ -249,20 +343,25 @@ class Bot(d09.Client):
             time.sleep(max(0.0, next_tick - time.monotonic()))
 
 
-def chunk_lag(bot, start, end, skip=()):
-    """Seconds from a column coming into view distance of the bot to its
-    arrival, for columns first wanted between `start` and `end` (bot time)."""
+def chunk_lag(bot, start, managed, sendable=None, skip=()):
+    """(lags in ms, required, missing) on a walk that began at `start` (bot
+    time) from `managed` (x, z). Every column the server must send (see
+    `required_columns`) must have come; a lag runs from the column coming
+    into view distance of the bot, at a position the server kept, to its
+    arrival: moves held at the edge of a delayed column do not count.
+    Columns in `skip` (the delayed one) must come too, but have no lag."""
     arrived, _ = bot.columns()
-    wanted = {}
+    required = required_columns(bot.path, start, managed, sendable)
+    corrections = [t for t, _ in bot.teleports if t > start]
+    in_reach = {}
     for t, x, z in bot.path:
-        cx, cz = int(x // 16), int(z // 16)
-        for column in ((cx + i, cz + j) for i in range(-VIEW, VIEW + 1) for j in range(-VIEW, VIEW + 1)):
-            wanted.setdefault(column, t)
-    lags = []
-    for column, t in wanted.items():
-        if start < t <= end and column in arrived and column not in skip:
-            lags.append(round((arrived[column] - t) * 1000))
-    return lags
+        if t > start and not any(t < c <= t + REJECTED for c in corrections):
+            for column in view_of(chunk_of(x, z)):
+                in_reach.setdefault(column, t)
+    missing = sorted(c for c in required if c not in arrived)
+    lags = {c: round((arrived[c] - in_reach[c]) * 1000)
+            for c in required if c in arrived and c not in skip}
+    return lags, len(required), missing
 
 
 class Vanilla:
@@ -308,6 +407,8 @@ class Session:
         self.world = world
         self.kind = args.server
         self.runs = 0
+        # Ferrite sends only populated, lit chunks; vanilla does the rest.
+        self.sendable = populated(world) if self.kind == "ferrite" else None
         if self.kind == "vanilla":
             self.dir = world.parent
             for name in ("minecraft_server.1.7.10.jar", "log4j2_17-111.xml", "eula.txt"):
@@ -324,8 +425,10 @@ class Session:
             self.metrics_file = self.world.parent / f"metrics-{self.runs}.json"
             extra = ["--view-distance", str(VIEW), "--gamemode", "0",
                      "--io-threads", str(self.args.io_threads),
-                     "--metrics", str(self.metrics_file),
-                     "--debug-chunk-delay", f"{DELAY_MS}@{DELAYED[0]},{DELAYED[1]}"]
+                     "--metrics", str(self.metrics_file)]
+            if self.runs == 1:
+                # The walk of run 1 only; the east bot rejoins inside it.
+                extra += ["--debug-chunk-delay", f"{DELAY_MS}@{DELAYED[0]},{DELAYED[1]}"]
             self.server = d09.Ferrite(self.args.ferrite, self.world, extra)
             self.port = self.server.port
             wait_log(self.server, "Server ready")
@@ -369,9 +472,12 @@ def join_all(session):
     for name, _, _ in BOTS:
         bot = Bot(session.port, name)
         at, first = bot.wait_spawn()
-        last, count = bot.wait_view()
-        joined[name] = {"spawn": at, "first_position_ms": round(first * 1000),
-                        "view_ms": round(last * 1000), "columns": count}
+        expected = expected_view(bot.managed, session.sendable)
+        last = bot.wait_view(expected)
+        joined[name] = {"spawn": at, "managed": bot.managed,
+                        "first_position_ms": round(first * 1000),
+                        "view_ms": round(last * 1000), "columns": len(expected),
+                        "not_populated": len(view_of(chunk_of(*bot.managed))) - len(expected)}
         bots.append(bot)
         time.sleep(0.5)
     return bots, joined
@@ -408,13 +514,17 @@ def run(args):
         sent_tp[name] = bot.now()
         session.server.command("tp {} {} {} {}".format(name, *start))
         bot.follow_tp(mark, start)
-    for bot in bots:
-        before = len(bot.columns()[0])
-        last, count = bot.wait_view()
+    walk_from = {}
+    for bot, (name, start, _) in zip(bots, BOTS):
+        # A short tp keeps the view where it was, as any move.
+        walk_from[name] = moved_view(joined[name]["managed"], start)
+        expected = expected_view(walk_from[name], session.sendable)
+        bot.wait_view(expected)
         # The columns the start point added, from the tp to the last.
-        views[bot.name] = {"new_columns": count - before,
-                           "after_tp_ms": round((last - sent_tp[bot.name]) * 1000)
-                           if count > before else 0}
+        have = bot.loaded()
+        new = [have[c] for c in expected if have[c] > sent_tp[name]]
+        views[name] = {"new_columns": len(new),
+                       "after_tp_ms": round((max(new) - sent_tp[name]) * 1000) if new else 0}
 
     digger, watchers = bots[0], bots[1:]
     before = {bot.name: len(bot.changes()) for bot in watchers}
@@ -433,13 +543,18 @@ def run(args):
     print(f"[{args.server}] dig seen by {sorted(seen)}", flush=True)
 
     walk_start = {bot.name: bot.now() for bot in bots}
-    walks, threads = {}, []
+    walks, walk_errors, threads = {}, {}, []
 
     def walk(bot, end):
         began = time.monotonic()
-        held = bot.walk(end)
+        try:
+            held = bot.walk(end)
+        except Exception as error:  # reported in the result, fails the run
+            walk_errors[bot.name] = repr(error)
+            return
         walks[bot.name] = {"seconds": round(time.monotonic() - began, 2), "corrections": len(held),
-                           "held_s": round(held[-1] - held[0], 2) if held else 0.0}
+                           "held_s": round(held[-1] - held[0], 2) if held else 0.0,
+                           "last_correction": held[-1] if held else None}
 
     for bot, (_, _, end) in zip(bots, BOTS):
         thread = threading.Thread(target=walk, args=(bot, end))
@@ -450,13 +565,25 @@ def run(args):
     time.sleep(3)                         # the last columns of the walk
     print(f"[{args.server}] walked {walks}", flush=True)
 
+    if walk_errors:
+        print(f"[{args.server}] walk errors {walk_errors}", flush=True)
     skip = {DELAYED} if args.server == "ferrite" else set()
-    lags, delayed = [], None
+    lags, walk_columns, delayed, entered = [], {}, None, None
     for bot in bots:
-        lags += chunk_lag(bot, walk_start[bot.name], bot.now(), skip)
-        if args.server == "ferrite" and bot is bots[0]:
-            arrived, _ = bot.columns()
-            delayed = arrived.get(DELAYED)
+        bot_lags, required, missing = chunk_lag(bot, walk_start[bot.name], walk_from[bot.name],
+                                                session.sendable, skip)
+        lags += bot_lags.values()
+        slowest = sorted(bot_lags.items(), key=lambda item: -item[1])[:5]
+        walk_columns[bot.name] = {"required": required, "missing": missing,
+                                  "slowest_ms": [[*c, ms] for c, ms in slowest]}
+    reached = {bot.name: bot.at == end for bot, (_, _, end) in zip(bots, BOTS)}
+    if args.server == "ferrite":
+        east = bots[0]
+        delayed = east.columns()[0].get(DELAYED)
+        # The first position inside the delayed column the server kept.
+        last = walks.get(east.name, {}).get("last_correction") or 0.0
+        entered = next((t for t, x, z in east.path
+                        if t > last and chunk_of(x, z)[0] == DELAYED[0]), None)
     mark = len(session.server.log)
     session.server.command("save-all")
     wait_log(session.server, "Saved the world", start=mark)
@@ -465,6 +592,8 @@ def run(args):
     leave_all(session, bots)
     figures, flagged = session.stop()
     result["run1"] = {"join": joined, "tp_view": views, "dig_seen_ms": seen, "walk": walks,
+                      "walk_errors": walk_errors, "reached_end": reached,
+                      "walk_columns": walk_columns,
                       "chunk_lag_ms": percentiles(lags), "unloads": unloads,
                       "server": figures, "flagged": flagged}
     print(f"[{args.server}] run 1 done", flush=True)
@@ -483,8 +612,8 @@ def run(args):
         mark = len(bot.teleports)
         session.server.command("tp {} {} {} {}".format(name, *start))
         bot.follow_tp(mark, start)
-    for bot in bots:
-        bot.wait_view()
+    for bot, (name, start, _) in zip(bots, BOTS):
+        bot.wait_view(expected_view(moved_view(joined[name]["managed"], start), session.sendable))
         after = list(bot.frames)[marks[bot.name]:]
         for _, packet_id, payload in after:
             found = block_in_chunks(packet_id, payload, DIG)
@@ -500,13 +629,31 @@ def run(args):
     result["run2"] = {"join": joined, "back_where_stopped": back,
                       "dig_block_from_chunks": {k: list(v) for k, v in block.items()},
                       "server": figures, "flagged": flagged}
-    ok = (len(seen) == len(watchers) and all(back.values()) and len(back) == len(BOTS)
-          and all(tuple(v) == (0, 0) for v in block.values()) and len(block) == len(BOTS)
-          and not result["run1"]["flagged"] and not result["run2"]["flagged"])
+    checks = {
+        "dig_seen_by_all": len(seen) == len(watchers),
+        "walks_finished": not walk_errors and len(walks) == len(BOTS),
+        "every_bot_at_its_end": all(reached.values()),
+        "walk_columns_all_came": all(not v["missing"] for v in walk_columns.values()),
+        "back_where_stopped": len(back) == len(BOTS) and all(back.values()),
+        "block_air_after_restart": len(block) == len(BOTS)
+        and all(tuple(v) == (0, 0) for v in block.values()),
+        "logs_clean": not result["run1"]["flagged"] and not result["run2"]["flagged"],
+    }
     if args.server == "ferrite":
-        held = walks["D11Bot1"]
-        ok = ok and held["corrections"] > 0 and delayed is not None
+        held = walks.get("D11Bot1", {})
+        checks["east_bot_held"] = held.get("corrections", 0) > 0
+        checks["delayed_column_came"] = delayed is not None
+        # Inside the delayed column only once it came (a move may cross it
+        # in flight).
+        checks["east_bot_entered_after_it"] = (delayed is not None and entered is not None
+                                               and entered >= delayed - ENTER_SLACK)
         result["run1"]["delayed_column_s"] = round(delayed - walk_start["D11Bot1"], 2) if delayed else None
+        result["run1"]["entered_delayed_s"] = (round(entered - walk_start["D11Bot1"], 2)
+                                               if entered else None)
+    result["checks"] = checks
+    ok = all(checks.values())
+    if not ok:
+        print("Failed checks:", [name for name, passed in checks.items() if not passed])
     result["ok"] = ok
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
@@ -559,9 +706,9 @@ def report(args):
 
     print()
     print("| Server | First position, ms | Full view after join, ms | After tp, ms | "
-          "Block change seen, ms | East bot held | Back where stopped | Broken block after restart | "
-          "Rejoin view, ms |")
-    print("|---|---|---|---|---|---|---|---|---|")
+          "Walk columns came / required | Block change seen, ms | East bot held | "
+          "Back where stopped | Broken block after restart | Rejoin view, ms |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         a, b = r["run1"], r["run2"]
         east = a["walk"]["D11Bot1"]
@@ -571,6 +718,8 @@ def report(args):
             str(max(v["first_position_ms"] for v in a["join"].values())),
             str(max(v["view_ms"] for v in a["join"].values())),
             str(max(v["after_tp_ms"] for v in a["tp_view"].values())),
+            "{}/{}".format(sum(v["required"] - len(v["missing"]) for v in a["walk_columns"].values()),
+                           sum(v["required"] for v in a["walk_columns"].values())),
             str(max(a["dig_seen_ms"].values())),
             held,
             f"{sum(b['back_where_stopped'].values())}/{len(b['back_where_stopped'])}",

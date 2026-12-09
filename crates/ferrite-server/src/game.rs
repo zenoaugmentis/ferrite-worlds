@@ -103,6 +103,8 @@ pub struct GameOptions {
     pub world_dir: PathBuf,
     /// Chunk I/O threads, for the metrics report (D11).
     pub io_threads: usize,
+    /// Measure the session (`--metrics`, D11). Off, nothing is collected.
+    pub metrics: bool,
 }
 
 /// Vanilla saves players and changed chunks every 900 ticks (45 s).
@@ -252,7 +254,7 @@ pub struct Game {
     /// How many players' views hold each chunk.
     viewers: HashMap<(i32, i32), u32>,
     tick: u64,
-    metrics: SessionMetrics,
+    metrics: Option<SessionMetrics>,
 }
 
 /// What one client has of each column: queued to its connection, and
@@ -399,14 +401,16 @@ impl Game {
             players: HashMap::new(),
             viewers: HashMap::new(),
             tick: 0,
-            metrics: SessionMetrics::new(options.io_threads),
+            metrics: options
+                .metrics
+                .then(|| SessionMetrics::new(options.io_threads)),
             options,
         }
     }
 
-    /// What the session measured so far (D11).
-    pub fn metrics(&self) -> &SessionMetrics {
-        &self.metrics
+    /// What the session measured so far (D11), with `--metrics`.
+    pub fn metrics(&self) -> Option<&SessionMetrics> {
+        self.metrics.as_ref()
     }
 
     /// One server tick.
@@ -457,8 +461,10 @@ impl Game {
 
     /// Records this tick's time, the queues and the finished reads.
     fn measure(&mut self, started: Instant) {
+        let Some(metrics) = &mut self.metrics else {
+            return;
+        };
         let stats = self.loader.take_stats();
-        let metrics = &mut self.metrics;
         metrics.read_us.extend(stats.read_us);
         metrics.wait_us.extend(stats.wait_us);
         metrics.delayed += stats.delayed;
@@ -1852,6 +1858,7 @@ mod tests {
             allow_flight: false,
             world_dir: dir.clone(),
             io_threads: 1,
+            metrics: false,
         };
         let (requests, receiver) = std::sync::mpsc::channel();
         let mut game = Game::new(loader, level, options, receiver);
@@ -1942,6 +1949,10 @@ mod tests {
             "{log:?}"
         );
         assert!(game.players[&session].client.has((-1, 0)));
+        assert!(
+            game.metrics().is_none(),
+            "nothing collected without --metrics"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
