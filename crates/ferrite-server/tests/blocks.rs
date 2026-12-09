@@ -511,6 +511,10 @@ fn failed_save_is_reported_and_written_again() {
     let mut server = start(&dir, "1");
     let (mut alex, _) = Bot::join(&server, "Alex");
     alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    // Every chunk of the view is read before the region file goes: a read
+    // still under way would fail too (on a slow machine it did).
+    let sent = server.expect_log("Sent ");
+    assert!(sent.contains(" 0 failed"), "{sent}");
     server.command("setblock 2 4 0 stone");
     server.expect_log("Block placed");
 
@@ -531,7 +535,7 @@ fn failed_save_is_reported_and_written_again() {
     server.expect_log("Saved the world");
     drop(alex);
     let (log, dir) = server.stop_keeping_world();
-    assert!(!log.iter().any(|line| line.contains("failed")), "{log:?}");
+    assert!(!log.iter().any(|line| line.contains("failed:")), "{log:?}");
 
     let root = saved_chunk(&dir, 0, 0);
     let Some(Value::Compound(level)) = root.get("Level") else {
