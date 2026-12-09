@@ -274,7 +274,8 @@ fn run(options: Options) -> io::Result<()> {
 
     // Vanilla saves the players and the world before it stops (D10).
     println!("Saving worlds");
-    if !game.save(true) {
+    let saved = game.save(true);
+    if !saved {
         println!("Some changes could not be saved (see above)");
     }
     // D11: the session's measurements.
@@ -300,7 +301,15 @@ fn run(options: Options) -> io::Result<()> {
     });
     runtime.shutdown_timeout(Duration::from_millis(100));
     println!("Server stopped.");
-    tick_result
+    tick_result?;
+    // The players are gone either way; a script that restarts the server
+    // must still learn that changes were lost.
+    if !saved {
+        return Err(io::Error::other(
+            "the last save failed: some changes were not written",
+        ));
+    }
+    Ok(())
 }
 
 /// Reads console commands until `stop`; others go to the world thread.

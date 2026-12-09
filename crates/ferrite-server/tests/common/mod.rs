@@ -114,8 +114,24 @@ impl Server {
         (log, world)
     }
 
+    /// Like [`Server::stop_with_status`], but keeps the world directory.
+    pub fn stop_with_status_keeping_world(
+        mut self,
+    ) -> (std::process::ExitStatus, Vec<String>, std::path::PathBuf) {
+        let world = std::mem::take(&mut self.world_dir);
+        let (status, log) = self.stop_with_status();
+        (status, log, world)
+    }
+
     /// Sends `stop` and returns the remaining log once the server exited.
-    pub fn stop(mut self) -> Vec<String> {
+    pub fn stop(self) -> Vec<String> {
+        let (status, log) = self.stop_with_status();
+        assert!(status.success(), "server exit status {status}");
+        log
+    }
+
+    /// Sends `stop`; the exit status and the remaining log.
+    pub fn stop_with_status(mut self) -> (std::process::ExitStatus, Vec<String>) {
         self.child
             .stdin
             .as_mut()
@@ -123,8 +139,8 @@ impl Server {
             .write_all(b"stop\n")
             .unwrap();
         let status = self.child.wait().unwrap();
-        assert!(status.success(), "server exit status {status}");
-        self.log.try_iter().collect()
+        // The reader ends at the end of the output: every line is in.
+        (status, self.log.iter().collect())
     }
 }
 

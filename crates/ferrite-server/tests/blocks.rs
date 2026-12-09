@@ -554,6 +554,45 @@ fn failed_save_is_reported_and_written_again() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn failed_last_save_fails_the_exit() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let mut server = start(&dir, "1");
+    let (mut alex, _) = Bot::join(&server, "Alex");
+    alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    let sent = server.expect_log("Sent ");
+    assert!(sent.contains(" 0 failed"), "{sent}");
+    server.command("setblock 2 4 0 stone");
+    server.expect_log("Block placed");
+
+    // The region file turns into a directory: the save on `stop` fails.
+    let region = dir.join("region").join("r.0.0.mca");
+    fs::remove_file(&region).unwrap();
+    fs::create_dir(&region).unwrap();
+    let (status, log, dir) = server.stop_with_status_keeping_world();
+    let said = |needle: &str| log.iter().any(|line| line.contains(needle));
+    assert!(said("Saving chunk (0, 0) failed"), "{log:?}");
+    assert!(said("Some changes could not be saved"), "{log:?}");
+    // The players are still let go before the server exits.
+    assert!(said("Server stopped."), "{log:?}");
+    assert!(!status.success(), "exit status {status}");
+    // The client was told the server closed, then the connection ended.
+    let mut reason = None;
+    while let Some(frame) = alex.session.next() {
+        if frame.id == DISCONNECT_ID {
+            reason = Some(String::from_utf8_lossy(&frame.payload).into_owned());
+        }
+    }
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Server closed")),
+        "{reason:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The player file of `name`, as vanilla reads it.
 fn player_file(dir: &Path, name: &str) -> HashMap<String, Value> {
     let path = dir
