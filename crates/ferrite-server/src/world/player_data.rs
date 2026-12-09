@@ -141,6 +141,12 @@ impl PlayerData {
         }
     }
 
+    /// Takes every tag of `file` (read later than this data was made) but
+    /// keeps the position tags of this data.
+    pub fn keep_tags_of(&mut self, file: PlayerData) {
+        self.rest = file.rest;
+    }
+
     /// The tags to write: the file's own, with the position tags (and, for
     /// a new file, the identity tags vanilla writes) set.
     fn to_tags(&self, uuid: &str) -> Compound {
@@ -251,5 +257,32 @@ mod tests {
                 .exists()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_tags_of_a_file_read_later() {
+        let mut tags = Compound::new();
+        tags.insert("Health".into(), Value::Short(9));
+        tags.insert(
+            "Pos".into(),
+            Value::List(vec![
+                Value::Double(0.0),
+                Value::Double(0.0),
+                Value::Double(0.0),
+            ]),
+        );
+        let file = PlayerData::from_tags(tags);
+        let mut data = PlayerData::new((5.5, 4.0, -2.5), (90.0, 0.0), true, 0.0);
+        data.keep_tags_of(file);
+        let written = data.to_tags("045c9d41-be6f-37d0-b9ee-6839104f8ddd");
+        assert_eq!(written.get("Health"), Some(&Value::Short(9)));
+        assert_eq!(
+            written.get("Pos"),
+            Some(&Value::List(vec![
+                Value::Double(5.5),
+                Value::Double(4.0),
+                Value::Double(-2.5)
+            ]))
+        );
     }
 }

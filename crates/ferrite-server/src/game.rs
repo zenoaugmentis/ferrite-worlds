@@ -158,6 +158,9 @@ struct Player {
     uuid: String,
     /// The player's file as read (or new): its unknown tags are kept.
     data: PlayerData,
+    /// The file exists but could not be read: it is never overwritten
+    /// until a later read succeeds (see [`write_player`]).
+    file_unreadable: bool,
     outbox: Outbox<Outgoing>,
     position: watch::Sender<Option<PlayerPosition>>,
     kick: Arc<watch::Sender<Option<String>>>,
@@ -196,9 +199,49 @@ struct Player {
     changed: Vec<(i32, i32, i32)>,
 }
 
+/// The data of a player who left before it was written.
+struct UnsavedPlayer {
+    name: String,
+    data: PlayerData,
+    file_unreadable: bool,
+}
+
+/// Writes a player's file. A file that could not be read is read again
+/// first: if it reads now, its tags are kept with the new position; if it
+/// still does not, it is left as it is and the write counts as failed, so
+/// a passing read error never replaces the file (and the inventory and
+/// tags of mods in it). Vanilla starts such a player afresh and overwrites
+/// it; Ferrite does not.
+fn write_player(
+    files: &PlayerFiles,
+    uuid: &str,
+    data: &mut PlayerData,
+    file_unreadable: &mut bool,
+) -> Result<(), String> {
+    if *file_unreadable {
+        match files.load(uuid) {
+            Ok(file) => {
+                if let Some(file) = file {
+                    data.keep_tags_of(file);
+                }
+                *file_unreadable = false;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "its file could not be read and is kept unchanged: {error}"
+                ));
+            }
+        }
+    }
+    files.save(uuid, data).map_err(|error| error.to_string())
+}
+
 pub struct Game {
     loader: ChunkLoader,
     files: PlayerFiles,
+    /// Players who left while their file could not be written, by UUID:
+    /// written again by every save, and taken back if they rejoin first.
+    unsaved_players: HashMap<String, UnsavedPlayer>,
     /// Loaded chunks changed since they were last saved.
     dirty: HashSet<(i32, i32)>,
     level: LevelInfo,
@@ -348,6 +391,7 @@ impl Game {
         Self {
             loader,
             files: PlayerFiles::new(&options.world_dir),
+            unsaved_players: HashMap::new(),
             dirty: HashSet::new(),
             level,
             random: SpawnRandom::from_clock(),
@@ -439,6 +483,7 @@ impl Game {
         for session in sessions {
             ok &= self.save_player(session);
         }
+        ok &= self.save_left_players();
         if let Err(error) = self.loader.retry_failed() {
             println!("Saving chunks failed: {error}");
             ok = false;
@@ -483,13 +528,45 @@ impl Game {
         player.data.rotation = (mover.yaw, mover.pitch);
         player.data.on_ground = mover.on_ground();
         player.data.fall_distance = mover.fall_distance();
-        match self.files.save(&player.uuid, &player.data) {
+        match write_player(
+            &self.files,
+            &player.uuid,
+            &mut player.data,
+            &mut player.file_unreadable,
+        ) {
             Ok(()) => true,
             Err(error) => {
                 println!("Saving player {} failed: {error}", player.name);
                 false
             }
         }
+    }
+
+    /// Writes again the players who left unsaved; `false` if any still fails.
+    fn save_left_players(&mut self) -> bool {
+        let mut ok = true;
+        let mut uuids: Vec<String> = self.unsaved_players.keys().cloned().collect();
+        uuids.sort_unstable();
+        for uuid in uuids {
+            let Some(unsaved) = self.unsaved_players.get_mut(&uuid) else {
+                continue;
+            };
+            match write_player(
+                &self.files,
+                &uuid,
+                &mut unsaved.data,
+                &mut unsaved.file_unreadable,
+            ) {
+                Ok(()) => {
+                    self.unsaved_players.remove(&uuid);
+                }
+                Err(error) => {
+                    println!("Saving player {} failed: {error}", unsaved.name);
+                    ok = false;
+                }
+            }
+        }
+        ok
     }
 
     fn join(
@@ -512,13 +589,21 @@ impl Game {
         for older in older {
             self.leave(older);
         }
-        let data = match self.files.load(&uuid) {
-            Ok(data) => data,
-            Err(error) => {
-                // Vanilla starts such a player afresh, as new.
-                eprintln!("ferrite-server: player file of {name}: {error}");
-                None
-            }
+        // Data that left unsaved is newer than the file.
+        let (data, file_unreadable) = match self.unsaved_players.remove(&uuid) {
+            Some(unsaved) => (Some(unsaved.data), unsaved.file_unreadable),
+            None => match self.files.load(&uuid) {
+                Ok(data) => (data, false),
+                Err(error) => {
+                    // Vanilla starts such a player afresh, as new, and so
+                    // does Ferrite; but the file is kept (see write_player).
+                    println!(
+                        "Failed to load player data for {name}: {error}; \
+                         the file is kept and not overwritten until it can be read"
+                    );
+                    (None, true)
+                }
+            },
         };
         let saved = data
             .as_ref()
@@ -527,6 +612,7 @@ impl Game {
             name,
             uuid,
             data: data.unwrap_or_default(),
+            file_unreadable,
             outbox,
             position,
             kick,
@@ -575,8 +661,19 @@ impl Game {
     }
 
     fn leave(&mut self, session: SessionId) {
-        self.save_player(session);
+        let saved = self.save_player(session);
         if let Some(player) = self.players.remove(&session) {
+            if !saved {
+                // Kept until a save writes it, or until the player is back.
+                self.unsaved_players.insert(
+                    player.uuid.clone(),
+                    UnsavedPlayer {
+                        name: player.name.clone(),
+                        data: player.data.clone(),
+                        file_unreadable: player.file_unreadable,
+                    },
+                );
+            }
             for chunk in player.view {
                 self.release(chunk);
             }
