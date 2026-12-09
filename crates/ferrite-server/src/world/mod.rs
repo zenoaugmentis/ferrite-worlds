@@ -42,6 +42,10 @@ impl Dimension {
 pub struct WorldReader {
     path: PathBuf,
     level_data: Option<Compound>,
+    /// One lock per region file: writes from several I/O threads (D11)
+    /// must not pick the same free sectors. Reads need no lock: a write
+    /// never touches the sectors or header entry of another chunk.
+    region_locks: std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
 }
 
 impl WorldReader {
@@ -65,7 +69,11 @@ impl WorldReader {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(with_path(&level_path, error)),
         };
-        Ok(Self { path, level_data })
+        Ok(Self {
+            path,
+            level_data,
+            region_locks: Default::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -148,6 +156,14 @@ impl WorldReader {
         let path = dir.join(region::filename(x, z));
         let write = || {
             let nbt = chunk.encode()?;
+            let lock = {
+                let mut locks = self
+                    .region_locks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::sync::Arc::clone(locks.entry(path.clone()).or_default())
+            };
+            let _region = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::fs::create_dir_all(&dir)?;
             let file = std::fs::OpenOptions::new()
                 .read(true)

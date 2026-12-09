@@ -36,7 +36,7 @@ fn publishes_s06_reference_chunk() -> io::Result<()> {
         (15, 255, 15),
     ];
 
-    let mut loader = ChunkLoader::new(world, 2)?;
+    let mut loader = ChunkLoader::new(world, 2, 1)?;
     assert_eq!(loader.request(key)?, RequestStatus::Queued);
     assert!(matches!(loader.state(key), Some(ChunkState::Loading)));
 

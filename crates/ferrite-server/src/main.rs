@@ -22,7 +22,12 @@ use tokio::sync::watch;
 
 const USAGE: &str = "Usage: ferrite-server --world-dir <path> [--bind <ip>] [--port <port>] \
                      [--motd <text>] [--max-players <n>] [--gamemode <0-2>] \
-                     [--difficulty <0-3>] [--view-distance <3-15>] [--spawn-protection <n>]                      [--allow-flight <true|false>] [--debug-chunk-delay <ms>[@<cx>,<cz>]]...";
+                     [--difficulty <0-3>] [--view-distance <3-15>] [--spawn-protection <n>] \
+                     [--allow-flight <true|false>] [--debug-chunk-delay <ms>[@<cx>,<cz>]]... \
+                     [--io-threads <1-16>] [--metrics <file>]";
+
+/// Chunk I/O threads at most (D11).
+const MAX_IO_THREADS: usize = 16;
 
 /// On `stop`, how long players get to receive "Server closed".
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -38,6 +43,8 @@ struct Options {
     spawn_protection: i32,
     allow_flight: bool,
     chunk_delays: Vec<ChunkDelay>,
+    io_threads: usize,
+    metrics: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -72,6 +79,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
     let mut spawn_protection = DEFAULT_SPAWN_PROTECTION;
     let mut allow_flight = false;
     let mut chunk_delays = Vec::new();
+    let mut io_threads = 1;
+    let mut metrics = None;
 
     while let Some(flag) = args.next() {
         let flag = flag
@@ -83,6 +92,13 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
                 return Err("--world-dir must not be empty".into());
             }
             world_dir = Some(PathBuf::from(value));
+            continue;
+        }
+        if flag == "--metrics" {
+            if value.is_empty() {
+                return Err("--metrics must not be empty".into());
+            }
+            metrics = Some(PathBuf::from(value));
             continue;
         }
         let text = value
@@ -134,6 +150,13 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
                     _ => return Err("--allow-flight needs true or false".into()),
                 }
             }
+            "--io-threads" => {
+                io_threads = text
+                    .parse()
+                    .ok()
+                    .filter(|threads| (1..=MAX_IO_THREADS).contains(threads))
+                    .ok_or(format!("--io-threads needs a number 1-{MAX_IO_THREADS}"))?
+            }
             "--debug-chunk-delay" => chunk_delays.push(
                 parse_chunk_delay(&text)
                     .ok_or("--debug-chunk-delay needs <ms> or <ms>@<cx>,<cz>")?,
@@ -154,6 +177,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Options, Strin
         spawn_protection,
         allow_flight,
         chunk_delays,
+        io_threads,
+        metrics,
     })
 }
 
@@ -181,7 +206,7 @@ fn run(options: Options) -> io::Result<()> {
     let world = WorldReader::open(options.world_dir)?;
     let level = world.level_info();
     let world_path = world.path().to_owned();
-    let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY)?;
+    let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?;
     if !options.chunk_delays.is_empty() {
         println!("Debug: delaying chunks {:?}", options.chunk_delays);
         chunks.set_delays(options.chunk_delays.clone());
@@ -204,6 +229,7 @@ fn run(options: Options) -> io::Result<()> {
             adventure: options.game_mode == GameMode::Adventure,
             allow_flight: options.allow_flight,
             world_dir: world_path.clone(),
+            io_threads: options.io_threads,
         },
         world_rx,
     );
@@ -247,6 +273,15 @@ fn run(options: Options) -> io::Result<()> {
     if !game.save(true) {
         println!("Some changes could not be saved (see above)");
     }
+    // D11: the session's measurements.
+    if let Some(path) = &options.metrics {
+        for line in game.metrics().summary() {
+            println!("{line}");
+        }
+        if let Err(error) = fs::write(path, game.metrics().json()) {
+            println!("Writing metrics to {} failed: {error}", path.display());
+        }
+    }
 
     // Vanilla tells every player "Server closed" before it exits.
     let _ = stop.send(true);
@@ -284,6 +319,20 @@ mod tests {
     fn parse(extra: &[&str]) -> Result<Options, String> {
         let args = ["--world-dir", "w"].iter().chain(extra);
         parse_args(args.map(OsString::from))
+    }
+
+    #[test]
+    fn metrics_flags() {
+        let options = parse(&[]).unwrap();
+        assert_eq!((options.io_threads, options.metrics), (1, None));
+        let options = parse(&["--io-threads", "4", "--metrics", "m.json"]).unwrap();
+        assert_eq!(options.io_threads, 4);
+        assert_eq!(options.metrics, Some(PathBuf::from("m.json")));
+        for bad in ["0", "17", "x"] {
+            assert!(parse(&["--io-threads", bad]).is_err());
+        }
+        assert!(parse(&["--metrics", ""]).is_err());
+        assert!(!USAGE.contains("  ["), "usage lines are joined cleanly");
     }
 
     #[test]

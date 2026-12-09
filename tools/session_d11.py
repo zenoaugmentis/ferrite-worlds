@@ -1,0 +1,604 @@
+"""D11: the first session, scripted, with its timings.
+
+``run`` plays one session on a copy of a world, on Ferrite or on the vanilla
+1.7.10 server, with four bots as the load:
+
+1. The bots join one by one and are put on fixed start points by ``tp``.
+2. One bot breaks a grass block by hand; the others watch for the change.
+3. The bots walk ~95 blocks east, west, north and south at walking speed.
+   On Ferrite, a column on the east route is delayed (``--debug-chunk-
+   delay``), so the east bot is held at the edge until it comes.
+4. ``save-all``, the bots leave, the server stops.
+5. The server starts again on the same files; the bots join again. Each must
+   come back where it stopped, and the broken block must come as air in the
+   chunk data.
+
+What the clients see is measured the same way on both servers: time to the
+first position and to a full view, chunk lag on the walk (from the column
+coming into view distance of the bot to its arrival), the block change
+latency, corrections. The servers' own figures: Ferrite writes its tick
+time, chunk read and wait times and queue sizes (``--metrics``); vanilla's
+tick times come from its ``tickTimeArray`` through ``TickTimesAgent``.
+
+``report`` puts several results into one Markdown table.
+
+Only the standard library is used.
+"""
+import argparse
+import json
+import platform
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import trace_d09 as d09  # noqa: E402
+
+VIEW = 4
+STEP = 0.2158          # blocks per tick when walking (vanilla, on the ground)
+TICK = 0.05
+DELAYED = (34, -34)    # on the east route; Ferrite only
+DELAY_MS = 20000
+DIG = (463, 3, -542)   # grass next to the start points
+BOTS = [
+    # name, start, end
+    ("D11Bot1", (462.5, 4.0, -540.5), (558.5, 4.0, -540.5)),  # east
+    ("D11Bot2", (459.5, 4.0, -540.5), (363.5, 4.0, -540.5)),  # west
+    ("D11Bot3", (461.5, 4.0, -543.5), (461.5, 4.0, -639.5)),  # north
+    ("D11Bot4", (461.5, 4.0, -538.5), (461.5, 4.0, -444.5)),  # south
+]
+WATCH = (0x21, 0x22, 0x23, 0x26)
+C2S_DIG = 0x07
+# Log lines that mean something went wrong.
+FLAGS = ("failed:", "Saving failed", "moved wrongly", "moved too quickly",
+         "Can't keep up", "ferrite-server:", "Kicking")
+# Vanilla on a fresh server directory: its lists do not exist yet.
+BENIGN = ("FileNotFoundException: banned-players.json", "FileNotFoundException: banned-ips.json",
+          "FileNotFoundException: ops.json", "FileNotFoundException: whitelist.json",
+          # log4j racing the shutdown hook when vanilla stops.
+          "AppenderLoggingException", "java.io.IOException: Stream Closed")
+
+VANILLA_PROPERTIES = d09.S09_PROPERTIES.replace(
+    "view-distance=3", f"view-distance={VIEW}").replace(
+    "motd=Ferrite D09 S09 reference", "motd=Ferrite D11 reference")
+
+
+def percentiles(values):
+    """Nearest-rank p50/p95/p99 and max, as Ferrite reports them."""
+    values = sorted(values)
+    if not values:
+        return {"count": 0, "p50": 0, "p95": 0, "p99": 0, "max": 0}
+
+    def rank(p):
+        k = -(-p * len(values) // 100)  # ceil
+        return values[min(len(values), max(1, k)) - 1]
+    return {"count": len(values), "p50": rank(50), "p95": rank(95), "p99": rank(99),
+            "max": values[-1]}
+
+
+def columns_of(packet_id, payload):
+    """(loaded, unloaded) columns in a chunk packet."""
+    if packet_id == 0x26:
+        count, length = struct.unpack(">hi", payload[:6])
+        meta = payload[7 + length:]
+        return [struct.unpack(">ii", meta[12 * i:12 * i + 8]) for i in range(count)], []
+    if packet_id == 0x21:
+        x, z, ground_up, primary = struct.unpack(">ii?H", payload[:11])
+        if ground_up and primary == 0:
+            return [], [(x, z)]
+        return [(x, z)], []
+    return [], []
+
+
+def block_changes(packet_id, payload):
+    """[((x, y, z), id)] in a Block Change or Multi Block Change."""
+    if packet_id == 0x23:
+        x, y, z = struct.unpack(">iBi", payload[:9])
+        value, _ = d09.read_varint(payload, 9)
+        return [((x, y, z), value)]
+    if packet_id == 0x22:
+        cx, cz, count = struct.unpack(">iih", payload[:10])
+        out = []
+        for i in range(count):
+            (record,) = struct.unpack(">I", payload[14 + 4 * i:18 + 4 * i])
+            local = record >> 16
+            out.append(((cx * 16 + (local >> 12), local & 0xff, cz * 16 + (local >> 8 & 15)),
+                        record >> 4 & 0xfff))
+        return out
+    return []
+
+
+def block_in_chunks(packet_id, payload, at):
+    """(id, meta) of one block if a chunk packet carries its column."""
+    if packet_id == 0x21:
+        x, z, ground_up, primary, add, length = struct.unpack(">ii?HHi", payload[:17])
+        if not ground_up or primary == 0:
+            return None
+        # One column: the same layout as a bulk of one.
+        payload = (struct.pack(">hi?", 1, length, True) + payload[17:17 + length]
+                   + struct.pack(">iiHH", x, z, primary, add))
+    elif packet_id != 0x26:
+        return None
+    count, length = struct.unpack(">hi", payload[:6])
+    meta = payload[7 + length:]
+    data = None
+    offset = 0
+    for i in range(count):
+        cx, cz, primary, add = struct.unpack(">iiHH", meta[12 * i:12 * i + 12])
+        sections = [y for y in range(16) if primary >> y & 1]
+        n = len(sections)
+        if (cx, cz) == (at[0] >> 4, at[2] >> 4) and at[1] >> 4 in sections:
+            data = data or zlib.decompress(payload[7:7 + length])
+            k = sections.index(at[1] >> 4)
+            j = (at[1] & 15) * 256 + (at[2] & 15) * 16 + (at[0] & 15)
+            metas = offset + 4096 * n + 2048 * k
+            return data[offset + 4096 * k + j], data[metas + j // 2] >> 4 * (j % 2) & 15
+        offset += n * (4096 + 3 * 2048) + bin(add).count("1") * 2048 + 256
+    return None
+
+
+class Bot(d09.Client):
+    """A client that walks and keeps what it sent and received."""
+
+    def __init__(self, port, name):
+        super().__init__(port, name, watch=WATCH)
+        self.name = name
+        self.connected_at = time.monotonic()
+        self.path = []      # (monotonic time, x, z) of every position sent
+        self.at = None
+
+    def now(self):
+        return time.monotonic() - self.started
+
+    def wait_spawn(self, timeout=20, quiet=0.5):
+        """The join position. Vanilla sends it twice; the last one counts."""
+        self.wait_teleport(1, timeout=timeout)
+        while self.now() - self.teleports[-1][0] < quiet:
+            time.sleep(0.05)
+        at = self.teleports[-1][1]
+        self.echo(at, on_ground=True)
+        self.at = at
+        return at, self.teleports[0][0]
+
+    def follow_tp(self, mark, target, timeout=10):
+        """Confirms the teleport to `target` that came after `mark`."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for _, at in self.teleports[mark:]:
+                if abs(at[0] - target[0]) < 1e-9 and abs(at[2] - target[2]) < 1e-9:
+                    self.echo(at, on_ground=True)
+                    self.at = at
+                    self.path.append((self.now(), at[0], at[2]))
+                    return at
+            time.sleep(0.01)
+        raise TimeoutError(f"{self.name} was not moved to {target}")
+
+    def follow_teleport(self, count, timeout=10):
+        at = self.wait_teleport(count, timeout=timeout)
+        self.echo(at, on_ground=True)
+        self.at = at
+        self.path.append((self.now(), at[0], at[2]))
+        return at
+
+    def move(self, at):
+        x, y, z = at
+        self.send(d09.frame(d09.C2S_POSITION, struct.pack(">dddd?", x, y, y + 1.62, z, True)))
+        self.at = at
+        self.path.append((self.now(), x, z))
+
+    def dig(self, status, at, face=1):
+        x, y, z = at
+        self.send(d09.frame(C2S_DIG, struct.pack(">biBib", status, x, y, z, face)))
+
+    def columns(self):
+        """{column: first arrival} and the unloads, in this bot's time."""
+        arrived, unloads = {}, []
+        for t, packet_id, payload in list(self.frames):
+            loaded, unloaded = columns_of(packet_id, payload)
+            for column in loaded:
+                arrived.setdefault(column, t)
+            unloads += unloaded
+        return arrived, unloads
+
+    def changes(self):
+        out = []
+        for t, packet_id, payload in list(self.frames):
+            out += [(t, at, value) for at, value in block_changes(packet_id, payload)]
+        return out
+
+    def wait_view(self, quiet=2.0, timeout=30):
+        """Waits until no column came for `quiet` seconds; the last arrival."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            arrived, _ = self.columns()
+            last = max(arrived.values(), default=0.0)
+            if arrived and self.now() - last >= quiet:
+                return last, len(arrived)
+            time.sleep(0.1)
+        raise TimeoutError(f"{self.name}: view did not settle")
+
+    def walk(self, end, timeout=120):
+        """Walks to `end` on a straight line; corrections are followed."""
+        seen = len(self.teleports)
+        held = []
+        next_tick = time.monotonic()
+        deadline = next_tick + timeout
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{self.name} did not reach {end}")
+            if len(self.teleports) > seen:
+                seen = len(self.teleports)
+                held.append(self.teleports[-1][0])
+                self.follow_teleport(seen)
+            else:
+                x, y, z = self.at
+                dx, dz = end[0] - x, end[2] - z
+                distance = (dx * dx + dz * dz) ** 0.5
+                if distance < 1e-9:
+                    return held
+                step = min(STEP, distance)
+                self.move((x + dx / distance * step, y, z + dz / distance * step))
+            next_tick += TICK
+            time.sleep(max(0.0, next_tick - time.monotonic()))
+
+
+def chunk_lag(bot, start, end, skip=()):
+    """Seconds from a column coming into view distance of the bot to its
+    arrival, for columns first wanted between `start` and `end` (bot time)."""
+    arrived, _ = bot.columns()
+    wanted = {}
+    for t, x, z in bot.path:
+        cx, cz = int(x // 16), int(z // 16)
+        for column in ((cx + i, cz + j) for i in range(-VIEW, VIEW + 1) for j in range(-VIEW, VIEW + 1)):
+            wanted.setdefault(column, t)
+    lags = []
+    for column, t in wanted.items():
+        if start < t <= end and column in arrived and column not in skip:
+            lags.append(round((arrived[column] - t) * 1000))
+    return lags
+
+
+class Vanilla:
+    def __init__(self, stand, server_dir, world, ticks_file, agent):
+        self.log = []
+        self.proc = subprocess.Popen(
+            [str(stand / "java8/bin/java.exe"), "-Xmx1G", "-Dfile.encoding=UTF-8",
+             "-Dlog4j.configurationFile=log4j2_17-111.xml",
+             f"-javaagent:{agent}={ticks_file}",
+             "-jar", "minecraft_server.1.7.10.jar", "nogui"],
+            cwd=server_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        for line in self.proc.stdout:
+            self.log.append(line.rstrip())
+
+    def command(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def stop(self):
+        self.command("stop")
+        self.proc.wait(120)
+
+
+def wait_log(server, needle, start=0, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for line in server.log[start:]:
+            if needle in line:
+                return line
+        time.sleep(0.05)
+    raise TimeoutError(f"server did not log {needle!r}")
+
+
+class Session:
+    """One server kind on one world directory, started as often as needed."""
+
+    def __init__(self, args, world):
+        self.args = args
+        self.world = world
+        self.kind = args.server
+        self.runs = 0
+        if self.kind == "vanilla":
+            self.dir = world.parent
+            for name in ("minecraft_server.1.7.10.jar", "log4j2_17-111.xml", "eula.txt"):
+                shutil.copy2(args.stand / "server-s06" / name, self.dir / name)
+            port = d09_free_port()
+            (self.dir / "server.properties").write_text(
+                VANILLA_PROPERTIES.format(port=port, level=world.name), encoding="ascii")
+            self.port = port
+
+    def start(self):
+        self.runs += 1
+        self.started = time.monotonic()
+        if self.kind == "ferrite":
+            self.metrics_file = self.world.parent / f"metrics-{self.runs}.json"
+            extra = ["--view-distance", str(VIEW), "--gamemode", "0",
+                     "--io-threads", str(self.args.io_threads),
+                     "--metrics", str(self.metrics_file),
+                     "--debug-chunk-delay", f"{DELAY_MS}@{DELAYED[0]},{DELAYED[1]}"]
+            self.server = d09.Ferrite(self.args.ferrite, self.world, extra)
+            self.port = self.server.port
+            wait_log(self.server, "Server ready")
+        else:
+            self.ticks_file = self.world.parent / f"ticks-{self.runs}.txt"
+            self.server = Vanilla(self.args.stand, self.dir, self.world, self.ticks_file,
+                                  self.args.agent.resolve())
+            wait_log(self.server, "Done (", timeout=300)
+            wait_log(self.server, "TickTimesAgent: counting", timeout=30)
+
+    def stop(self):
+        self.server.stop()
+        seconds = time.monotonic() - self.started
+        if self.kind == "ferrite":
+            figures = json.loads(self.metrics_file.read_text(encoding="utf-8"))
+        else:
+            lines = self.ticks_file.read_text().splitlines()
+            ticks = [int(line) for line in lines if line.isdigit()]
+            marks = [tuple(map(int, line.split()[2:4])) for line in lines if line.startswith("# at ")]
+            (t0, n0), (t1, n1) = marks[0], marks[-1]
+            figures = {"ticks": len(ticks), "seconds": round(seconds, 3),
+                       "tps": (n1 - n0) / ((t1 - t0) / 1000) if t1 > t0 else 0.0,
+                       "tick_us": percentiles(ticks),
+                       "lost": sum(int(line.split()[2]) for line in
+                                   self.ticks_file.read_text().splitlines() if line.startswith("# lost"))}
+        flagged = [line for line in self.server.log
+                   if (any(bad in line for bad in FLAGS) or "exception" in line.lower())
+                   and not any(ok in line for ok in BENIGN)]
+        return figures, flagged
+
+
+def d09_free_port():
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def join_all(session):
+    bots, joined = [], {}
+    for name, _, _ in BOTS:
+        bot = Bot(session.port, name)
+        at, first = bot.wait_spawn()
+        last, count = bot.wait_view()
+        joined[name] = {"spawn": at, "first_position_ms": round(first * 1000),
+                        "view_ms": round(last * 1000), "columns": count}
+        bots.append(bot)
+        time.sleep(0.5)
+    return bots, joined
+
+
+def leave_all(session, bots):
+    mark = len(session.server.log)
+    for bot in bots:
+        # A clean end of stream, as a client that quits.
+        try:
+            bot.sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    for name, _, _ in BOTS:
+        wait_log(session.server, f"{name} left the game", start=mark, timeout=30)
+
+
+def run(args):
+    sys.stdout.reconfigure(encoding="utf-8")
+    work = Path(tempfile.mkdtemp(prefix="ferrite-d11-"))
+    world = work / "world"
+    shutil.copytree(args.world, world)
+    session = Session(args, world)
+    result = {"server": args.server, "io_threads": args.io_threads if args.server == "ferrite" else None,
+              "view_distance": VIEW, "bots": len(BOTS)}
+
+    # Run 1: join, start points, dig, walk, save, leave, stop.
+    session.start()
+    bots, joined = join_all(session)
+    print(f"[{args.server}] joined", flush=True)
+    views, sent_tp = {}, {}
+    for bot, (name, start, _) in zip(bots, BOTS):
+        mark = len(bot.teleports)
+        sent_tp[name] = bot.now()
+        session.server.command("tp {} {} {} {}".format(name, *start))
+        bot.follow_tp(mark, start)
+    for bot in bots:
+        before = len(bot.columns()[0])
+        last, count = bot.wait_view()
+        # The columns the start point added, from the tp to the last.
+        views[bot.name] = {"new_columns": count - before,
+                           "after_tp_ms": round((last - sent_tp[bot.name]) * 1000)
+                           if count > before else 0}
+
+    digger, watchers = bots[0], bots[1:]
+    before = {bot.name: len(bot.changes()) for bot in watchers}
+    digger.dig(0, DIG)
+    time.sleep(1.2)                       # grass by hand: 18 ticks
+    sent = time.monotonic()
+    digger.dig(2, DIG)
+    seen = {}
+    deadline = time.monotonic() + 5
+    while len(seen) < len(watchers) and time.monotonic() < deadline:
+        for bot in watchers:
+            for t, at, value in bot.changes()[before[bot.name]:]:
+                if at == DIG and value == 0 and bot.name not in seen:
+                    seen[bot.name] = round((bot.started + t - sent) * 1000)
+        time.sleep(0.01)
+    print(f"[{args.server}] dig seen by {sorted(seen)}", flush=True)
+
+    walk_start = {bot.name: bot.now() for bot in bots}
+    walks, threads = {}, []
+
+    def walk(bot, end):
+        began = time.monotonic()
+        held = bot.walk(end)
+        walks[bot.name] = {"seconds": round(time.monotonic() - began, 2), "corrections": len(held),
+                           "held_s": round(held[-1] - held[0], 2) if held else 0.0}
+
+    for bot, (_, _, end) in zip(bots, BOTS):
+        thread = threading.Thread(target=walk, args=(bot, end))
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
+    time.sleep(3)                         # the last columns of the walk
+    print(f"[{args.server}] walked {walks}", flush=True)
+
+    skip = {DELAYED} if args.server == "ferrite" else set()
+    lags, delayed = [], None
+    for bot in bots:
+        lags += chunk_lag(bot, walk_start[bot.name], bot.now(), skip)
+        if args.server == "ferrite" and bot is bots[0]:
+            arrived, _ = bot.columns()
+            delayed = arrived.get(DELAYED)
+    mark = len(session.server.log)
+    session.server.command("save-all")
+    wait_log(session.server, "Saved the world", start=mark)
+    stopped_at = {bot.name: bot.at for bot in bots}
+    unloads = sum(len(bot.columns()[1]) for bot in bots)
+    leave_all(session, bots)
+    figures, flagged = session.stop()
+    result["run1"] = {"join": joined, "tp_view": views, "dig_seen_ms": seen, "walk": walks,
+                      "chunk_lag_ms": percentiles(lags), "unloads": unloads,
+                      "server": figures, "flagged": flagged}
+    print(f"[{args.server}] run 1 done", flush=True)
+
+    # Run 2: the same files; every bot back where it stopped, the block air.
+    session.start()
+    bots, joined = join_all(session)
+    back, block = {}, {}
+    for bot in bots:
+        spawn = joined[bot.name]["spawn"]
+        back[bot.name] = all(abs(a - b) < 1e-9 for a, b in zip(spawn, stopped_at[bot.name]))
+    # Back to the start points: the broken block comes with the chunks.
+    marks = {}
+    for bot, (name, start, _) in zip(bots, BOTS):
+        marks[name] = len(bot.frames)
+        mark = len(bot.teleports)
+        session.server.command("tp {} {} {} {}".format(name, *start))
+        bot.follow_tp(mark, start)
+    for bot in bots:
+        bot.wait_view()
+        after = list(bot.frames)[marks[bot.name]:]
+        for _, packet_id, payload in after:
+            found = block_in_chunks(packet_id, payload, DIG)
+            if found is not None:
+                block[bot.name] = found
+        if bot.name not in block:
+            arrived = [c for _, i, p in after for c in columns_of(i, p)[0]]
+            print(f"  {bot.name}: {len(after)} chunk packets after tp, "
+                  f"{len(arrived)} columns, dig column in them: "
+                  f"{(DIG[0] >> 4, DIG[2] >> 4) in arrived}", flush=True)
+    leave_all(session, bots)
+    figures, flagged = session.stop()
+    result["run2"] = {"join": joined, "back_where_stopped": back,
+                      "dig_block_from_chunks": {k: list(v) for k, v in block.items()},
+                      "server": figures, "flagged": flagged}
+    ok = (len(seen) == len(watchers) and all(back.values()) and len(back) == len(BOTS)
+          and all(tuple(v) == (0, 0) for v in block.values()) and len(block) == len(BOTS)
+          and not result["run1"]["flagged"] and not result["run2"]["flagged"])
+    if args.server == "ferrite":
+        held = walks["D11Bot1"]
+        ok = ok and held["corrections"] > 0 and delayed is not None
+        result["run1"]["delayed_column_s"] = round(delayed - walk_start["D11Bot1"], 2) if delayed else None
+    result["ok"] = ok
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    shutil.rmtree(work, ignore_errors=True)
+    print(json.dumps(result, indent=1))
+    print("RESULT:", "ok" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+def hardware():
+    if platform.system() != "Windows":
+        return platform.platform()
+    script = ("$c=Get-CimInstance Win32_Processor; $m=Get-CimInstance Win32_ComputerSystem; "
+              "$d=Get-PhysicalDisk | Select-Object -First 1; "
+              "\"$($c.Name.Trim()), $($c.NumberOfCores) cores / $($c.NumberOfLogicalProcessors) threads; "
+              "$([math]::Round($m.TotalPhysicalMemory/1GB)) GB RAM; $($d.FriendlyName) ($($d.MediaType))\"")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                         capture_output=True, text=True)
+    return out.stdout.strip() + f"; {platform.platform()}"
+
+
+def report(args):
+    sys.stdout.reconfigure(encoding="utf-8")
+    rows = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.results]
+
+    def label(r):
+        return "vanilla 1.7.10" if r["server"] == "vanilla" else f"Ferrite, {r['io_threads']} I/O"
+
+    def us(series):
+        return f"{series['p50']/1000:.2f} / {series['p95']/1000:.2f} / {series['p99']/1000:.2f}"
+
+    print(f"Hardware: {hardware()}\n")
+    print("| Run | Server | TPS | Tick, ms p50 / p95 / p99 | Chunk read, ms | Chunk wait, ms | "
+          "Load queue p50 / p95 / p99 / max | Send queue p99 / max | Chunk lag on walk, ms p50 / p95 / p99 |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        for run in ("run1", "run2"):
+            s = r[run]["server"]
+            lag = r[run].get("chunk_lag_ms")
+            cells = [run[-1], label(r), f"{s['tps']:.2f}", us(s["tick_us"])]
+            if r["server"] == "ferrite":
+                q = s["load_queue"]
+                cells += [us(s["chunk_read_us"]), us(s["chunk_wait_us"]),
+                          f"{q['p50']} / {q['p95']} / {q['p99']} / {q['max']}",
+                          f"{s['send_queue']['p99']} / {s['send_queue']['max']}"]
+            else:
+                cells += ["—", "—", "—", "—"]
+            cells.append(f"{lag['p50']} / {lag['p95']} / {lag['p99']}" if lag else "—")
+            print("| " + " | ".join(cells) + " |")
+
+    print()
+    print("| Server | First position, ms | Full view after join, ms | After tp, ms | "
+          "Block change seen, ms | East bot held | Back where stopped | Broken block after restart | "
+          "Rejoin view, ms |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        a, b = r["run1"], r["run2"]
+        east = a["walk"]["D11Bot1"]
+        held = f"{east['held_s']} s, {east['corrections']} corrections" if east["corrections"] else "no"
+        cells = [
+            label(r),
+            str(max(v["first_position_ms"] for v in a["join"].values())),
+            str(max(v["view_ms"] for v in a["join"].values())),
+            str(max(v["after_tp_ms"] for v in a["tp_view"].values())),
+            str(max(a["dig_seen_ms"].values())),
+            held,
+            f"{sum(b['back_where_stopped'].values())}/{len(b['back_where_stopped'])}",
+            "air" if all(tuple(v) == (0, 0) for v in b["dig_block_from_chunks"].values())
+            and len(b["dig_block_from_chunks"]) == r["bots"] else "NOT air",
+            str(max(v["view_ms"] for v in b["join"].values())),
+        ]
+        print("| " + " | ".join(cells) + " |")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("server", choices=("ferrite", "vanilla"))
+    p.add_argument("--world", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--ferrite", type=Path, default=Path("target/release/ferrite-server.exe"))
+    p.add_argument("--io-threads", type=int, default=1)
+    p.add_argument("--stand", type=Path, default=Path.home() / "Documents" / "ferrite-reference")
+    p.add_argument("--agent", type=Path, default=Path(".local/d11/tick-agent.jar"))
+    p.set_defaults(func=run)
+    p = sub.add_parser("report")
+    p.add_argument("results", nargs="+")
+    p.set_defaults(func=report)
+    args = parser.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == "__main__":
+    main()

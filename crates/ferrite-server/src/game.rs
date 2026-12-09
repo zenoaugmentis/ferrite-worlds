@@ -5,8 +5,8 @@
 //! 5 columns per player per tick.
 //!
 //! D09: check every movement packet like vanilla (`world::movement`), keep
-//! the view square centred on the player (recentred after 8 blocks, as
-//! vanilla's `PlayerManager` does), unload columns that leave it on the
+//! the view square centred on the player (moved after 8 blocks into another
+//! chunk, as vanilla's `PlayerManager` does; D11), unload columns that leave it on the
 //! client, and drop a chunk from memory once no player's view holds it.
 //!
 //! D10: break blocks by hand and place them in creative like vanilla, send
@@ -18,11 +18,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
 
 use ferrite_protocol::interact::{
     self as packets, BlockRecord, Digging, EFFECT_BLOCK_BREAK, ItemStack, Placement,
 };
 use ferrite_protocol::play::{MAX_BULK_COLUMNS, PlayerMovement, PlayerPosition};
+use ferrite_server::metrics::SessionMetrics;
 use ferrite_server::world::collision::BlockView;
 use ferrite_server::world::interact::{self, DIG_REACH_SQ, EARLY_FINISH, PLACE_REACH_SQ};
 use ferrite_server::world::loading::{ChunkKey, ChunkLoader, ChunkState, RequestStatus};
@@ -99,6 +101,8 @@ pub struct GameOptions {
     pub allow_flight: bool,
     /// Where the world and its `playerdata` are.
     pub world_dir: PathBuf,
+    /// Chunk I/O threads, for the metrics report (D11).
+    pub io_threads: usize,
 }
 
 /// Vanilla saves players and changed chunks every 900 ticks (45 s).
@@ -205,6 +209,7 @@ pub struct Game {
     /// How many players' views hold each chunk.
     viewers: HashMap<(i32, i32), u32>,
     tick: u64,
+    metrics: SessionMetrics,
 }
 
 /// What one client has of each column: queued to its connection, and
@@ -229,6 +234,14 @@ struct Held {
 }
 
 impl ClientChunks {
+    /// Columns queued and not yet written to the socket.
+    fn pending(&self) -> usize {
+        self.queued
+            .keys()
+            .filter(|column| !self.written.contains(column))
+            .count()
+    }
+
     fn queue(&mut self, columns: &[(i32, i32)]) -> u64 {
         let batch = self.next_batch;
         self.next_batch += 1;
@@ -337,17 +350,24 @@ impl Game {
             files: PlayerFiles::new(&options.world_dir),
             dirty: HashSet::new(),
             level,
-            options,
             random: SpawnRandom::from_clock(),
             requests,
             players: HashMap::new(),
             viewers: HashMap::new(),
             tick: 0,
+            metrics: SessionMetrics::new(options.io_threads),
+            options,
         }
+    }
+
+    /// What the session measured so far (D11).
+    pub fn metrics(&self) -> &SessionMetrics {
+        &self.metrics
     }
 
     /// One server tick.
     pub fn tick(&mut self, publish_budget: usize) {
+        let started = Instant::now();
         self.tick += 1;
         while let Ok(request) = self.requests.try_recv() {
             match request {
@@ -388,6 +408,24 @@ impl Game {
         if self.tick.is_multiple_of(AUTOSAVE_TICKS) {
             self.save(false);
         }
+        self.measure(started);
+    }
+
+    /// Records this tick's time, the queues and the finished reads.
+    fn measure(&mut self, started: Instant) {
+        let stats = self.loader.take_stats();
+        let metrics = &mut self.metrics;
+        metrics.read_us.extend(stats.read_us);
+        metrics.wait_us.extend(stats.wait_us);
+        metrics.delayed += stats.delayed;
+        metrics.load_queue.push(self.loader.outstanding() as u64);
+        let sending: usize = self
+            .players
+            .values()
+            .map(|player| player.client.pending())
+            .sum();
+        metrics.send_queue.push(sending as u64);
+        metrics.tick_us.push_duration(started.elapsed());
     }
 
     /// Saves every player and every changed chunk, as vanilla's autosave
@@ -698,7 +736,7 @@ impl Game {
     }
 
     /// Moves the view square with the player, as vanilla's `PlayerManager`:
-    /// after 8 blocks, new chunks are queued nearest first and chunks that
+    /// after 8 blocks into another chunk ([`moves_view`]), new chunks are queued nearest first and chunks that
     /// left the view are unloaded on the client and released.
     fn recentre(&mut self, session: SessionId, force: bool) {
         let radius = self.options.view_distance;
@@ -709,12 +747,11 @@ impl Game {
             return;
         };
         let (x, z) = (mover.x, mover.z);
-        let (dx, dz) = (x - player.managed.0, z - player.managed.1);
-        if !force && dx * dx + dz * dz < RECENTRE_DISTANCE_SQ {
+        if !force && !moves_view(player.managed, (x, z)) {
             return;
         }
         player.managed = (x, z);
-        let (cx, cz) = ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
+        let (cx, cz) = (vanilla_chunk(x), vanilla_chunk(z));
         let square = view_square(cx, cz, radius);
         let wanted: HashSet<(i32, i32)> = square.iter().copied().collect();
 
@@ -1523,6 +1560,24 @@ fn overworld(x: i32, z: i32) -> ChunkKey {
     }
 }
 
+/// The chunk of a player coordinate as vanilla's `PlayerManager` takes it:
+/// `(int) pos >> 4`, which truncates toward zero, so from -1 to 0 (and from
+/// -16k - 1 to -16k) it is one chunk east or south of `floor`.
+fn vanilla_chunk(position: f64) -> i32 {
+    (position as i32) >> 4
+}
+
+/// Vanilla's `updatePlayerPertinentChunks`: the view moves once the player
+/// is 8 blocks from where it last moved *and* in another chunk. Only then
+/// is that position kept: 8 blocks within one chunk change nothing, so the
+/// next chunk border moves the view at once (D11).
+fn moves_view(managed: (f64, f64), now: (f64, f64)) -> bool {
+    let (dx, dz) = (now.0 - managed.0, now.1 - managed.1);
+    dx * dx + dz * dz >= RECENTRE_DISTANCE_SQ
+        && (vanilla_chunk(now.0), vanilla_chunk(now.1))
+            != (vanilla_chunk(managed.0), vanilla_chunk(managed.1))
+}
+
 /// The (2r+1)² chunks around the player's chunk, nearest first; ties keep
 /// row order so the result is deterministic.
 fn view_square(cx: i32, cz: i32, radius: i32) -> Vec<(i32, i32)> {
@@ -1536,6 +1591,27 @@ fn view_square(cx: i32, cz: i32, radius: i32) -> Vec<(i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_moves_at_the_chunk_border_after_eight_blocks() {
+        // Walking east from 462.5 (chunk 28): at 470.5 the player is 8
+        // blocks away and in chunk 29, so the view moves and 470.5 is kept.
+        assert!(!moves_view((462.5, 0.5), (470.4, 0.5)));
+        assert!(moves_view((462.5, 0.5), (470.5, 0.5)));
+        // 8 blocks on, still in chunk 29: nothing, and 470.5 stays.
+        assert!(!moves_view((470.5, 0.5), (479.9, 0.5)));
+        // The next border moves it at once.
+        assert!(moves_view((470.5, 0.5), (480.0, 0.5)));
+        // Vanilla truncates: -0.5 is chunk 0, -16.5 is chunk -1.
+        assert_eq!(vanilla_chunk(-0.5), 0);
+        assert_eq!(vanilla_chunk(-16.5), -1);
+        assert_eq!(vanilla_chunk(-17.0), -2);
+        assert_eq!(vanilla_chunk(-540.5), -34);
+        assert!(
+            !moves_view((0.5, 8.0), (0.5, -0.5)),
+            "both in chunk 0 for vanilla"
+        );
+    }
 
     #[test]
     fn view_square_is_nearest_first() {
@@ -1664,7 +1740,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ferrite game test {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_flat_world(&dir);
-        let loader = ChunkLoader::new(WorldReader::open(&dir).unwrap(), 32).unwrap();
+        let loader = ChunkLoader::new(WorldReader::open(&dir).unwrap(), 32, 1).unwrap();
         let level = LevelInfo {
             spawn: (8, 4, 8),
             game_type: 2, // no random offset
@@ -1678,6 +1754,7 @@ mod tests {
             adventure: false,
             allow_flight: false,
             world_dir: dir.clone(),
+            io_threads: 1,
         };
         let (requests, receiver) = std::sync::mpsc::channel();
         let mut game = Game::new(loader, level, options, receiver);
