@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-client"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1.0.157"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
