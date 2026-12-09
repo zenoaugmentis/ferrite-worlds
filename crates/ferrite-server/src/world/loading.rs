@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -6,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Chunk, Dimension, WorldReader};
+use crate::metrics::Samples;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ChunkKey {
@@ -34,8 +36,9 @@ struct Request {
     id: u64,
 }
 
-/// Work for the I/O thread, done in the order it was queued: a chunk
-/// written before it is read again is read as written (D10).
+/// Work for an I/O thread, done in the order it was queued. Every job of
+/// one chunk goes to the same thread, so a chunk written before it is read
+/// again is read as written (D10).
 enum Job {
     Read(Request),
     /// Write this version of the chunk; the result goes back with its id.
@@ -47,6 +50,23 @@ enum Job {
 struct Completion {
     request: Request,
     result: io::Result<Option<Chunk>>,
+    /// Time the I/O thread spent on the read.
+    read_time: Duration,
+}
+
+/// One I/O thread's read and write.
+pub type ReadFn = Box<dyn FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send>;
+pub type WriteFn = Box<dyn FnMut(ChunkKey, &Chunk) -> io::Result<()> + Send>;
+
+/// Measurements of finished reads (D11), taken with [`ChunkLoader::take_stats`].
+#[derive(Debug, Default)]
+pub struct LoadStats {
+    /// I/O thread time per read (µs).
+    pub read_us: Samples,
+    /// Request to publish, for reads without a debug delay (µs).
+    pub wait_us: Samples,
+    /// Reads held by a debug delay.
+    pub delayed: u64,
 }
 
 /// Test and diagnostics aid (`--debug-chunk-delay`): publish a finished
@@ -60,6 +80,7 @@ pub struct ChunkDelay {
 struct Entry {
     request_id: u64,
     state: ChunkState,
+    requested: Instant,
 }
 
 /// The last version of a chunk sent to be written, until the I/O thread
@@ -81,7 +102,8 @@ pub struct SaveFailure {
 type WriteResult = (ChunkKey, u64, io::Result<()>);
 
 pub struct ChunkLoader {
-    jobs: Sender<Job>,
+    /// One queue per I/O thread.
+    jobs: Vec<Sender<Job>>,
     completions: Receiver<Completion>,
     written: Receiver<WriteResult>,
     unsaved: HashMap<ChunkKey, Unsaved>,
@@ -93,17 +115,25 @@ pub struct ChunkLoader {
     delays: Vec<ChunkDelay>,
     /// Finished reads waiting out their delay.
     held: Vec<(Instant, Completion)>,
+    /// Kept only once [`ChunkLoader::collect_stats`] is called (`--metrics`):
+    /// a server without it collects nothing.
+    stats: Option<LoadStats>,
 }
 
 impl ChunkLoader {
-    pub fn new(world: WorldReader, capacity: usize) -> io::Result<Self> {
+    /// A loader with `workers` I/O threads reading and writing `world`.
+    pub fn new(world: WorldReader, capacity: usize, workers: usize) -> io::Result<Self> {
         let world = Arc::new(world);
-        let writer = Arc::clone(&world);
-        Self::with_io(
-            capacity,
-            move |key| world.read_chunk(key.dimension, key.x, key.z),
-            move |key, chunk| writer.write_chunk(key.dimension, key.x, key.z, chunk),
-        )
+        Self::with_workers(capacity, workers, |_| {
+            let reader = Arc::clone(&world);
+            let writer = Arc::clone(&world);
+            (
+                Box::new(move |key: ChunkKey| reader.read_chunk(key.dimension, key.x, key.z)),
+                Box::new(move |key: ChunkKey, chunk: &Chunk| {
+                    writer.write_chunk(key.dimension, key.x, key.z, chunk)
+                }),
+            )
+        })
     }
 
     #[cfg(test)]
@@ -114,10 +144,21 @@ impl ChunkLoader {
         Self::with_io(capacity, read, |_, _| Ok(()))
     }
 
+    #[cfg(test)]
     fn with_io(
         capacity: usize,
-        mut read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
-        mut write: impl FnMut(ChunkKey, &Chunk) -> io::Result<()> + Send + 'static,
+        read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
+        write: impl FnMut(ChunkKey, &Chunk) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let mut io: Option<(ReadFn, WriteFn)> = Some((Box::new(read), Box::new(write)));
+        Self::with_workers(capacity, 1, |_| io.take().expect("one worker"))
+    }
+
+    /// `make(index)` gives each of the `workers` threads its read and write.
+    pub fn with_workers(
+        capacity: usize,
+        workers: usize,
+        mut make: impl FnMut(usize) -> (ReadFn, WriteFn),
     ) -> io::Result<Self> {
         if capacity == 0 {
             return Err(io::Error::new(
@@ -125,22 +166,42 @@ impl ChunkLoader {
                 "chunk loader capacity must be positive",
             ));
         }
+        if workers == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "chunk loader needs at least one I/O thread",
+            ));
+        }
 
         // Reads are limited by `outstanding`: every completion still counts
         // against capacity until publish_ready drains it. Writes are not
         // limited; they must never be dropped.
-        let (jobs, queue) = mpsc::channel::<Job>();
         let (completed, completions) = mpsc::channel();
         let (wrote, written) = mpsc::channel::<WriteResult>();
-
-        thread::Builder::new()
-            .name("ferrite-chunk-io".into())
-            .spawn(move || {
+        let mut jobs = Vec::with_capacity(workers);
+        for index in 0..workers {
+            let (queue_tx, queue) = mpsc::channel::<Job>();
+            let (mut read, mut write) = make(index);
+            let completed = completed.clone();
+            let wrote = wrote.clone();
+            let name = if workers == 1 {
+                "ferrite-chunk-io".to_owned()
+            } else {
+                format!("ferrite-chunk-io-{index}")
+            };
+            thread::Builder::new().name(name).spawn(move || {
                 for job in queue {
                     match job {
                         Job::Read(request) => {
+                            let started = Instant::now();
                             let result = read(request.key);
-                            if completed.send(Completion { request, result }).is_err() {
+                            let read_time = started.elapsed();
+                            let completion = Completion {
+                                request,
+                                result,
+                                read_time,
+                            };
+                            if completed.send(completion).is_err() {
                                 break;
                             }
                         }
@@ -156,6 +217,8 @@ impl ChunkLoader {
                     }
                 }
             })?;
+            jobs.push(queue_tx);
+        }
 
         Ok(Self {
             jobs,
@@ -169,7 +232,31 @@ impl ChunkLoader {
             next_id: 0,
             delays: Vec::new(),
             held: Vec::new(),
+            stats: None,
         })
+    }
+
+    /// The I/O thread for a chunk: always the same one, so the jobs of one
+    /// chunk stay in order.
+    fn queue_of(&self, key: ChunkKey) -> &Sender<Job> {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        &self.jobs[(hasher.finish() % self.jobs.len() as u64) as usize]
+    }
+
+    /// Reads requested and not yet published.
+    pub fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+
+    /// Starts measuring finished reads (D11, `--metrics`).
+    pub fn collect_stats(&mut self) {
+        self.stats.get_or_insert_with(LoadStats::default);
+    }
+
+    /// Measurements since the last call; empty unless collected.
+    pub fn take_stats(&mut self) -> LoadStats {
+        self.stats.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Delays publishing of finished reads (see [`ChunkDelay`]).
@@ -194,7 +281,14 @@ impl ChunkLoader {
             let state = ChunkState::Ready(Arc::clone(&unsaved.chunk));
             let request_id = self.next_id;
             self.next_id += 1;
-            self.entries.insert(key, Entry { request_id, state });
+            self.entries.insert(
+                key,
+                Entry {
+                    request_id,
+                    state,
+                    requested: Instant::now(),
+                },
+            );
             return Ok(RequestStatus::Queued);
         }
         if self.outstanding == self.capacity {
@@ -202,7 +296,7 @@ impl ChunkLoader {
         }
 
         let id = self.next_id;
-        self.jobs
+        self.queue_of(key)
             .send(Job::Read(Request { key, id }))
             .map_err(|_| stopped())?;
         self.next_id += 1;
@@ -212,6 +306,7 @@ impl ChunkLoader {
             Entry {
                 request_id: id,
                 state: ChunkState::Loading,
+                requested: Instant::now(),
             },
         );
         Ok(RequestStatus::Queued)
@@ -247,7 +342,7 @@ impl ChunkLoader {
     fn write(&mut self, key: ChunkKey, chunk: Arc<Chunk>) -> io::Result<()> {
         let id = self.next_write;
         self.next_write += 1;
-        self.jobs
+        self.queue_of(key)
             .send(Job::Write(key, id, Arc::clone(&chunk)))
             .map_err(|_| stopped())?;
         self.unsaved.insert(
@@ -308,8 +403,14 @@ impl ChunkLoader {
     /// whose last write failed (they stay queued for the next save).
     pub fn flush(&mut self) -> io::Result<Vec<SaveFailure>> {
         let (done, wait) = mpsc::channel();
-        self.jobs.send(Job::Flush(done)).map_err(|_| stopped())?;
-        wait.recv().map_err(|_| stopped())?;
+        for queue in &self.jobs {
+            queue
+                .send(Job::Flush(done.clone()))
+                .map_err(|_| stopped())?;
+        }
+        for _ in &self.jobs {
+            wait.recv().map_err(|_| stopped())?;
+        }
         self.poll_writes();
         let mut failed: Vec<SaveFailure> = self
             .unsaved
@@ -333,18 +434,19 @@ impl ChunkLoader {
         let now = Instant::now();
         let mut published = 0;
         while published < budget {
-            let completion = if let Some(index) = self.held.iter().position(|(at, _)| *at <= now) {
-                self.held.swap_remove(index).1
-            } else {
-                let Ok(completion) = self.completions.try_recv() else {
-                    break;
+            let (completion, delayed) =
+                if let Some(index) = self.held.iter().position(|(at, _)| *at <= now) {
+                    (self.held.swap_remove(index).1, true)
+                } else {
+                    let Ok(completion) = self.completions.try_recv() else {
+                        break;
+                    };
+                    if let Some(delay) = self.delay_of(completion.request.key) {
+                        self.held.push((now + delay, completion));
+                        continue;
+                    }
+                    (completion, false)
                 };
-                if let Some(delay) = self.delay_of(completion.request.key) {
-                    self.held.push((now + delay, completion));
-                    continue;
-                }
-                completion
-            };
             published += 1;
             self.outstanding -= 1;
 
@@ -356,6 +458,16 @@ impl ChunkLoader {
                 continue;
             }
 
+            if let Some(stats) = &mut self.stats {
+                stats.read_us.push_duration(completion.read_time);
+                if delayed {
+                    stats.delayed += 1;
+                } else {
+                    stats
+                        .wait_us
+                        .push_duration(now.saturating_duration_since(entry.requested));
+                }
+            }
             entry.state = match completion.result {
                 Ok(Some(chunk)) => ChunkState::Ready(Arc::new(chunk)),
                 Ok(None) => ChunkState::Missing,
@@ -464,6 +576,191 @@ mod tests {
         release_tx.send(()).unwrap();
         drain(&mut loader);
         assert!(matches!(loader.state(FIRST), Some(ChunkState::Ready(_))));
+    }
+
+    #[test]
+    fn collects_no_stats_unless_asked() {
+        let mut loader = ChunkLoader::with_reader(4, |key| Ok(Some(empty_chunk(key)))).unwrap();
+        loader.request(FIRST).unwrap();
+        drain(&mut loader);
+        assert!(loader.stats.is_none());
+        assert!(loader.take_stats().read_us.is_empty());
+    }
+
+    #[test]
+    fn worker_threads_read_in_parallel() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut loader = ChunkLoader::with_workers(8, 2, |_| {
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            releases.push(release_tx);
+            let started = started_tx.clone();
+            (
+                Box::new(move |key: ChunkKey| {
+                    started.send(key).unwrap();
+                    release_rx.recv_timeout(TIMEOUT).unwrap();
+                    Ok(Some(empty_chunk(key)))
+                }),
+                Box::new(|_: ChunkKey, _: &Chunk| Ok(())),
+            )
+        })
+        .unwrap();
+        loader.collect_stats();
+        // Two chunks that go to different threads.
+        let worker = |loader: &ChunkLoader, key| {
+            let queue = loader.queue_of(key) as *const Sender<Job>;
+            loader
+                .jobs
+                .iter()
+                .position(|q| std::ptr::eq(q, queue))
+                .unwrap()
+        };
+        let first = FIRST;
+        let second = (0..64)
+            .map(|x| ChunkKey { x, ..FIRST })
+            .find(|&key| worker(&loader, key) != worker(&loader, first))
+            .unwrap();
+        loader.request(first).unwrap();
+        loader.request(second).unwrap();
+        // Both reads are under way before either is let go.
+        let mut seen = [
+            started_rx.recv_timeout(TIMEOUT).unwrap(),
+            started_rx.recv_timeout(TIMEOUT).unwrap(),
+        ];
+        seen.sort_by_key(|key| key.x);
+        let mut expected = [first, second];
+        expected.sort_by_key(|key| key.x);
+        assert_eq!(seen, expected);
+        for release in &releases {
+            release.send(()).unwrap();
+        }
+        drain(&mut loader);
+        assert!(matches!(loader.state(first), Some(ChunkState::Ready(_))));
+        assert!(matches!(loader.state(second), Some(ChunkState::Ready(_))));
+        let stats = loader.take_stats();
+        assert_eq!((stats.read_us.len(), stats.wait_us.len()), (2, 2));
+        assert!(loader.take_stats().read_us.is_empty());
+    }
+
+    #[test]
+    fn reads_while_another_chunk_of_the_region_grows_the_file() {
+        let dir = std::env::temp_dir().join(format!("ferrite read write {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let world = Arc::new(WorldReader::open(&dir).unwrap());
+        let chunk = |x| {
+            let mut chunk = empty_chunk(ChunkKey {
+                dimension: Dimension::Overworld,
+                x,
+                z: 0,
+            });
+            chunk
+                .level_rest
+                .insert("xPos".into(), fastnbt::Value::Int(x));
+            chunk
+                .level_rest
+                .insert("zPos".into(), fastnbt::Value::Int(0));
+            chunk
+        };
+        let stable = chunk(1);
+        world
+            .write_chunk(Dimension::Overworld, 1, 0, &stable)
+            .unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (world, done) = (Arc::clone(&world), Arc::clone(&done));
+                thread::spawn(move || {
+                    let mut reads = 0;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) || reads == 0 {
+                        world
+                            .read_chunk(Dimension::Overworld, 1, 0)
+                            .unwrap()
+                            .unwrap();
+                        reads += 1;
+                    }
+                })
+            })
+            .collect();
+        // Every write appends a new chunk at the end of the file and points
+        // its header entry past the old end; incompressible bytes keep each
+        // one over a sector.
+        let mut random = 0x2545_f491_4f6c_dd1d_u64;
+        for slot in 2..1024 {
+            let (x, z) = (slot % 32, slot / 32);
+            let mut new = chunk(x);
+            new.level_rest.insert("zPos".into(), fastnbt::Value::Int(z));
+            let bytes: Vec<i8> = (0..6000)
+                .map(|_| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    random as i8
+                })
+                .collect();
+            new.level_rest.insert(
+                "Noise".into(),
+                fastnbt::Value::ByteArray(fastnbt::ByteArray::new(bytes)),
+            );
+            world.write_chunk(Dimension::Overworld, x, z, &new).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("a read failed while the file grew");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn four_threads_write_one_region_and_read_it_back() {
+        let dir = std::env::temp_dir().join(format!("ferrite io threads {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let world = WorldReader::open(&dir).unwrap();
+        let mut loader = ChunkLoader::new(world, 64, 4).unwrap();
+        let keys: Vec<ChunkKey> = (0..64)
+            .map(|i| ChunkKey {
+                dimension: Dimension::Overworld,
+                x: i % 8,
+                z: i / 8,
+            })
+            .collect();
+        // Every chunk is new: read as missing, then filled and saved.
+        for &key in &keys {
+            loader.request(key).unwrap();
+        }
+        drain(&mut loader);
+        for &key in &keys {
+            let mut chunk = empty_chunk(key);
+            chunk
+                .level_rest
+                .insert("xPos".into(), fastnbt::Value::Int(key.x));
+            chunk
+                .level_rest
+                .insert("zPos".into(), fastnbt::Value::Int(key.z));
+            for y in 0..(key.x + key.z * 8) {
+                chunk.set_block(y % 16, y, 0, 1, 0).unwrap();
+            }
+            loader.entries.get_mut(&key).unwrap().state = ChunkState::Ready(Arc::new(chunk));
+            assert!(loader.save(key).unwrap());
+        }
+        assert!(loader.flush().unwrap().is_empty());
+        for &key in &keys {
+            loader.unload(key);
+            loader.request(key).unwrap();
+        }
+        drain(&mut loader);
+        for &key in &keys {
+            let Some(ChunkState::Ready(chunk)) = loader.state(key) else {
+                panic!("{key:?} not read back");
+            };
+            let height = key.x + key.z * 8;
+            for y in 0..64 {
+                let id = chunk.block(y % 16, y, 0).unwrap().id;
+                assert_eq!(id, u16::from(y < height), "{key:?} y {y}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

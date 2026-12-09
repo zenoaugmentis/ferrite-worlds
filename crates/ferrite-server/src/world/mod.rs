@@ -42,6 +42,12 @@ impl Dimension {
 pub struct WorldReader {
     path: PathBuf,
     level_data: Option<Compound>,
+    /// One lock per region file, for several I/O threads (D11). Writes are
+    /// exclusive: two must not pick the same free sectors. Reads share it,
+    /// but wait for a write: a read checks the whole header against the
+    /// file size, and a write that grows the file and changes the header
+    /// in between would make even another chunk look broken.
+    region_locks: std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::RwLock<()>>>>,
 }
 
 impl WorldReader {
@@ -65,7 +71,11 @@ impl WorldReader {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(with_path(&level_path, error)),
         };
-        Ok(Self { path, level_data })
+        Ok(Self {
+            path,
+            level_data,
+            region_locks: Default::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -122,17 +132,29 @@ impl WorldReader {
             .path
             .join(dimension.region_dir())
             .join(region::filename(x, z));
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(with_path(&path, error)),
+        // Only the bytes are read under the lock; decoding is not.
+        let bytes = {
+            let lock = self.region_lock(&path);
+            let _region = lock.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(with_path(&path, error)),
+            };
+            region::read_chunk(file, x, z).map_err(|error| with_path(&path, error))?
         };
-        let read = || {
-            region::read_chunk(file, x, z)?
-                .map(|bytes| Chunk::decode(&bytes, dimension, x, z))
-                .transpose()
-        };
-        read().map_err(|error| with_path(&path, error))
+        bytes
+            .map(|bytes| Chunk::decode(&bytes, dimension, x, z))
+            .transpose()
+            .map_err(|error| with_path(&path, error))
+    }
+
+    fn region_lock(&self, path: &Path) -> std::sync::Arc<std::sync::RwLock<()>> {
+        let mut locks = self
+            .region_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::sync::Arc::clone(locks.entry(path.to_path_buf()).or_default())
     }
 
     /// Writes one chunk into its region file (D10), creating the file and
@@ -148,6 +170,10 @@ impl WorldReader {
         let path = dir.join(region::filename(x, z));
         let write = || {
             let nbt = chunk.encode()?;
+            let lock = self.region_lock(&path);
+            let _region = lock
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::fs::create_dir_all(&dir)?;
             let file = std::fs::OpenOptions::new()
                 .read(true)

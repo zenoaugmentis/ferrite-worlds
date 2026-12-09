@@ -511,6 +511,10 @@ fn failed_save_is_reported_and_written_again() {
     let mut server = start(&dir, "1");
     let (mut alex, _) = Bot::join(&server, "Alex");
     alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    // Every chunk of the view is read before the region file goes: a read
+    // still under way would fail too (on a slow machine it did).
+    let sent = server.expect_log("Sent ");
+    assert!(sent.contains(" 0 failed"), "{sent}");
     server.command("setblock 2 4 0 stone");
     server.expect_log("Block placed");
 
@@ -531,7 +535,7 @@ fn failed_save_is_reported_and_written_again() {
     server.expect_log("Saved the world");
     drop(alex);
     let (log, dir) = server.stop_keeping_world();
-    assert!(!log.iter().any(|line| line.contains("failed")), "{log:?}");
+    assert!(!log.iter().any(|line| line.contains("failed:")), "{log:?}");
 
     let root = saved_chunk(&dir, 0, 0);
     let Some(Value::Compound(level)) = root.get("Level") else {
@@ -547,6 +551,154 @@ fn failed_save_is_reported_and_written_again() {
         panic!()
     };
     assert_eq!(blocks[4 * 256 + 2], 1); // stone
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_last_save_fails_the_exit() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let mut server = start(&dir, "1");
+    let (mut alex, _) = Bot::join(&server, "Alex");
+    alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    let sent = server.expect_log("Sent ");
+    assert!(sent.contains(" 0 failed"), "{sent}");
+    server.command("setblock 2 4 0 stone");
+    server.expect_log("Block placed");
+
+    // The region file turns into a directory: the save on `stop` fails.
+    let region = dir.join("region").join("r.0.0.mca");
+    fs::remove_file(&region).unwrap();
+    fs::create_dir(&region).unwrap();
+    let (status, log, dir) = server.stop_with_status_keeping_world();
+    let said = |needle: &str| log.iter().any(|line| line.contains(needle));
+    assert!(said("Saving chunk (0, 0) failed"), "{log:?}");
+    assert!(said("Some changes could not be saved"), "{log:?}");
+    // The players are still let go before the server exits.
+    assert!(said("Server stopped."), "{log:?}");
+    assert!(!status.success(), "exit status {status}");
+    // The client was told the server closed, then the connection ended.
+    let mut reason = None;
+    while let Some(frame) = alex.session.next() {
+        if frame.id == DISCONNECT_ID {
+            reason = Some(String::from_utf8_lossy(&frame.payload).into_owned());
+        }
+    }
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("Server closed")),
+        "{reason:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The player file of `name`, as vanilla reads it.
+fn player_file(dir: &Path, name: &str) -> HashMap<String, Value> {
+    let path = dir
+        .join("playerdata")
+        .join(format!("{}.dat", ferrite_uuid(name)));
+    let mut nbt = Vec::new();
+    GzDecoder::new(fs::read(path).unwrap().as_slice())
+        .read_to_end(&mut nbt)
+        .unwrap();
+    fastnbt::from_bytes(&nbt).unwrap()
+}
+
+fn pos((x, y, z): (f64, f64, f64)) -> Option<Value> {
+    Some(Value::List(vec![
+        Value::Double(x),
+        Value::Double(y),
+        Value::Double(z),
+    ]))
+}
+
+#[test]
+fn player_who_left_unsaved_is_written_later() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let mut server = start(&dir, "1");
+    let (mut alex, spawn) = Bot::join(&server, "Alex");
+    assert_eq!(spawn, (0.5, 4.0, 0.5));
+    let aside = (0.5, 4.0, 2.5);
+    // Moves count once the floor is on the client.
+    alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    alex.send(PLAYER_POSITION_ID, &position((0.5, 4.0, 1.5)));
+    alex.send(PLAYER_POSITION_ID, &position(aside));
+    let _ = alex.read(Duration::from_millis(300));
+
+    // A file where the player directory should be: no player file can be
+    // written.
+    let players = dir.join("playerdata");
+    let _ = fs::remove_dir_all(&players);
+    fs::write(&players, b"in the way").unwrap();
+    drop(alex);
+    // The connection reports the leave; the world thread then saves.
+    server.expect_log("Alex left the game");
+    server.expect_log("Saving player Alex failed");
+    server.command("save-all");
+    server.expect_log("Saving player Alex failed");
+    let line = server.expect_log("Saving");
+    assert!(line.starts_with("Saving failed"), "{line}");
+
+    // Back before it was written: from the unsaved data, not the spawn.
+    let (alex, back) = Bot::join(&server, "Alex");
+    assert_eq!(back, aside);
+    drop(alex);
+    server.expect_log("Alex left the game");
+    server.expect_log("Saving player Alex failed");
+
+    fs::remove_file(&players).unwrap();
+    server.command("save-all");
+    server.expect_log("Saved the world");
+    let (log, dir) = server.stop_keeping_world();
+    assert!(!log.iter().any(|line| line.contains("failed:")), "{log:?}");
+    assert_eq!(player_file(&dir, "Alex").get("Pos").cloned(), pos(aside));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unreadable_player_file_is_never_overwritten() {
+    let dir = temp_world_dir();
+    write_world(&dir);
+    let players = dir.join("playerdata");
+    fs::create_dir_all(&players).unwrap();
+    let file = players.join(format!("{}.dat", ferrite_uuid("Alex")));
+    fs::write(&file, b"not gzip at all").unwrap();
+
+    let mut server = start(&dir, "1");
+    let (mut alex, spawn) = Bot::join(&server, "Alex");
+    server.expect_log("Failed to load player data for Alex");
+    assert_eq!(spawn, (0.5, 4.0, 0.5), "started afresh, as vanilla");
+    let aside = (0.5, 4.0, 2.5);
+    // Moves count once the floor is on the client.
+    alex.wait_for(NEAR, (PLANKS, 0), Duration::from_secs(5));
+    alex.send(PLAYER_POSITION_ID, &position((0.5, 4.0, 1.5)));
+    alex.send(PLAYER_POSITION_ID, &position(aside));
+    let _ = alex.read(Duration::from_millis(300));
+    server.command("save-all");
+    server.expect_log("Saving player Alex failed: its file could not be read");
+    let line = server.expect_log("Saving");
+    assert!(line.starts_with("Saving failed"), "{line}");
+    assert_eq!(fs::read(&file).unwrap(), b"not gzip at all");
+
+    // The file reads again (the disk recovered): its tags stay, with the
+    // position of the session.
+    let mut nbt = HashMap::new();
+    nbt.insert("Health".to_owned(), Value::Short(7));
+    nbt.insert("ModTag".to_owned(), Value::Int(42));
+    nbt.insert("Pos".to_owned(), pos((9.5, 4.0, 9.5)).unwrap());
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&fastnbt::to_bytes(&nbt).unwrap()).unwrap();
+    fs::write(&file, gzip.finish().unwrap()).unwrap();
+    server.command("save-all");
+    server.expect_log("Saved the world");
+    drop(alex);
+    let (_, dir) = server.stop_keeping_world();
+    let player = player_file(&dir, "Alex");
+    assert_eq!(player.get("Health"), Some(&Value::Short(7)));
+    assert_eq!(player.get("ModTag"), Some(&Value::Int(42)));
+    assert_eq!(player.get("Pos").cloned(), pos(aside));
     let _ = fs::remove_dir_all(&dir);
 }
 
