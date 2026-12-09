@@ -3,11 +3,15 @@
 ``run`` plays one session on a copy of a world, on Ferrite or on the vanilla
 1.7.10 server, with four bots as the load:
 
-1. The bots join one by one and are put on fixed start points by ``tp``.
+1. The bots join one by one and are put on fixed start points by ``tp``,
+   through a point 32 blocks away, so that every walk starts with the view
+   centred on its start point whatever the join (`hop_for`).
 2. One bot breaks a grass block by hand; the others watch for the change.
 3. The bots walk ~95 blocks east, west, north and south at walking speed.
-   On Ferrite, a column on the east route is delayed (``--debug-chunk-
-   delay``), so the east bot is held at the edge until it comes.
+   With ``--chunk-delay`` (Ferrite only), a column on the east route is
+   delayed (``--debug-chunk-delay``), so the east bot is held at the edge
+   until it comes. Without it, the load is the same on both servers and no
+   bot may be corrected.
 4. ``save-all``, the bots leave, the server stops.
 5. The server starts again on the same files; the bots join again. Each must
    come back where it stopped, and the broken block must come as air in the
@@ -20,7 +24,9 @@ error in a walking thread, the dig seen by all, and on Ferrite the east bot
 inside the delayed column only once it came. Ferrite sends only chunks with
 ``TerrainPopulated`` and ``LightPopulated`` (vanilla populates and lights the
 others first; Ferrite cannot before world generation, D12), so for Ferrite
-those are left out of the expected views; their count is in the result.
+those are left out of the expected views; their count is in the result. On
+the walk none may be left out, so that both servers send the same columns:
+``prepare`` makes such a world, vanilla lighting every chunk on the routes.
 
 What the clients see is measured the same way on both servers: time to the
 first position and to a full view, chunk lag on the walk (from the column
@@ -29,7 +35,8 @@ latency, corrections. The servers' own figures: Ferrite writes its tick
 time, chunk read and wait times and queue sizes (``--metrics``); vanilla's
 tick times come from its ``tickTimeArray`` through ``TickTimesAgent``.
 
-``report`` puts several results into one Markdown table.
+``prepare`` copies a world after vanilla lit the routes; ``report`` puts
+several results into one Markdown table.
 
 Only the standard library is used.
 """
@@ -55,6 +62,7 @@ VIEW = 4
 STEP = 0.2158          # blocks per tick when walking (vanilla, on the ground)
 TICK = 0.05
 RECENTRE = 8.0         # blocks before vanilla moves the view (and a new chunk)
+HOP = 32.0             # blocks: the tp before the start point (`hop_for`)
 ENTER_SLACK = 0.25     # s: a move accepted as the delayed column is still in flight
 REJECTED = 0.25        # s: a move answered by a correction this soon was not kept
 DELAYED = (34, -34)    # on the east route; Ferrite only
@@ -343,25 +351,82 @@ class Bot(d09.Client):
             time.sleep(max(0.0, next_tick - time.monotonic()))
 
 
+def same_place(a, b):
+    return abs(a[0] - b[0]) < 1e-9 and abs(a[1] - b[1]) < 1e-9
+
+
+def kept_path(bot, start):
+    """The positions after `start` (bot time) the server kept: `bot.path`
+    without the moves a correction undid.
+
+    A correction puts the player back where the server last kept it, and
+    the server ignores moves until the client confirms it (the bot echoes
+    the correction at once, and that echo is in the path). So the moves
+    from the last one at the correction's place up to the echo were not
+    kept: the one that was answered and those already in flight. When the
+    correction's place is not a position the bot sent, the moves sent less
+    than ``REJECTED`` before it are taken as undone."""
+    path = bot.path
+    dropped = set()
+    for c, at in bot.teleports:
+        if c <= start:
+            continue
+        target = (at[0], at[-1])
+        echo = next((i for i, (t, x, z) in enumerate(path)
+                     if t >= c and same_place((x, z), target)), None)
+        anchor = None
+        if echo is not None:
+            anchor = next((i for i in range(echo - 1, -1, -1)
+                           if same_place(path[i][1:], target)), None)
+        if anchor is None:
+            dropped |= {i for i, (t, _, _) in enumerate(path) if t < c <= t + REJECTED}
+        else:
+            dropped |= set(range(anchor + 1, echo))
+    return [p for i, p in enumerate(path) if p[0] > start and i not in dropped]
+
+
 def chunk_lag(bot, start, managed, sendable=None, skip=()):
-    """(lags in ms, required, missing) on a walk that began at `start` (bot
-    time) from `managed` (x, z). Every column the server must send (see
-    `required_columns`) must have come; a lag runs from the column coming
-    into view distance of the bot, at a position the server kept, to its
-    arrival: moves held at the edge of a delayed column do not count.
-    Columns in `skip` (the delayed one) must come too, but have no lag."""
-    arrived, _ = bot.columns()
-    required = required_columns(bot.path, start, managed, sendable)
-    corrections = [t for t, _ in bot.teleports if t > start]
+    """The columns of a walk that began at `start` (bot time) from `managed`
+    (x, z), all from one history of positions, those the server kept
+    (`kept_path`):
+
+    - ``required``: the columns the server must send (`required_columns`);
+      ``excluded``: those left out as not ``sendable``;
+    - ``missing``: required columns that did not come after `start`;
+    - ``lags`` {column: ms}: from the first kept position that brought the
+      column into view distance of the bot to its first arrival after
+      `start`. Moves held at the edge of a delayed column do not count.
+      Columns in `skip` (the delayed one) must come, but have no lag;
+    - ``early``: columns that came before any kept position brought them in
+      reach. The history and the server disagree then, and the lag is not
+      counted; the session check fails.
+
+    Every required column is in reach by its own kept position, so a lag
+    exists for each required column that came."""
+    path = kept_path(bot, start)
+    everything = required_columns(path, start, managed)
+    required = (everything if sendable is None
+                else {c: t for c, t in everything.items() if c in sendable})
+    arrived = {}
+    for t, packet_id, payload in list(bot.frames):
+        if t > start:
+            for column in columns_of(packet_id, payload)[0]:
+                arrived.setdefault(column, t)
     in_reach = {}
-    for t, x, z in bot.path:
-        if t > start and not any(t < c <= t + REJECTED for c in corrections):
-            for column in view_of(chunk_of(x, z)):
-                in_reach.setdefault(column, t)
-    missing = sorted(c for c in required if c not in arrived)
-    lags = {c: round((arrived[c] - in_reach[c]) * 1000)
-            for c in required if c in arrived and c not in skip}
-    return lags, len(required), missing
+    for t, x, z in path:
+        for column in view_of(chunk_of(x, z)):
+            in_reach.setdefault(column, t)
+    lags, early = {}, []
+    for c in sorted(required):
+        if c not in arrived or c in skip:
+            continue
+        lag = round((arrived[c] - in_reach[c]) * 1000)
+        if lag < 0:
+            early.append(c)
+        else:
+            lags[c] = lag
+    return {"lags": lags, "required": len(required), "excluded": len(everything) - len(required),
+            "missing": sorted(c for c in required if c not in arrived), "early": early}
 
 
 class Vanilla:
@@ -426,7 +491,7 @@ class Session:
             extra = ["--view-distance", str(VIEW), "--gamemode", "0",
                      "--io-threads", str(self.args.io_threads),
                      "--metrics", str(self.metrics_file)]
-            if self.runs == 1:
+            if self.runs == 1 and getattr(self.args, "chunk_delay", False):
                 # The walk of run 1 only; the east bot rejoins inside it.
                 extra += ["--debug-chunk-delay", f"{DELAY_MS}@{DELAYED[0]},{DELAYED[1]}"]
             self.server = d09.Ferrite(self.args.ferrite, self.world, extra)
@@ -495,54 +560,49 @@ def leave_all(session, bots):
         wait_log(session.server, f"{name} left the game", start=mark, timeout=30)
 
 
-def run(args):
-    sys.stdout.reconfigure(encoding="utf-8")
-    work = Path(tempfile.mkdtemp(prefix="ferrite-d11-"))
-    world = work / "world"
-    shutil.copytree(args.world, world)
-    session = Session(args, world)
-    result = {"server": args.server, "io_threads": args.io_threads if args.server == "ferrite" else None,
-              "view_distance": VIEW, "bots": len(BOTS)}
+def hop_for(managed, start, avoid=None):
+    """A point 32 blocks from `start`, the farthest such from `managed`
+    (x, z): a tp there and back to `start` moves the view twice, so every
+    walk starts with the view at its start point, whatever the join. With
+    `avoid` (a column), only points whose view does not hold it."""
+    candidates = [(start[0] + dx, start[1], start[2] + dz)
+                  for dx, dz in ((HOP, 0), (-HOP, 0), (0, HOP), (0, -HOP))]
+    if avoid is not None:
+        candidates = [c for c in candidates if avoid not in view_of(chunk_of(c[0], c[2]))]
+    return max(candidates, key=lambda c: (c[0] - managed[0]) ** 2 + (c[2] - managed[1]) ** 2)
 
-    # Run 1: join, start points, dig, walk, save, leave, stop.
-    session.start()
-    bots, joined = join_all(session)
-    print(f"[{args.server}] joined", flush=True)
-    views, sent_tp = {}, {}
+
+def to_starts(session, bots, joined, avoid=None):
+    """Puts every bot on its start point through `hop_for`. Returns the view
+    centres (= the start points) and, per bot, the columns the tp back to
+    the start added and the time from that tp to the last of them."""
+    walk_from, views = {}, {}
     for bot, (name, start, _) in zip(bots, BOTS):
+        # The delayed column must come on the walk only.
+        hop = hop_for(joined[name]["managed"], start, avoid)
+        if moved_view(joined[name]["managed"], hop) != (hop[0], hop[2]):
+            raise RuntimeError(f"{name}: the hop {hop} does not move the view")
         mark = len(bot.teleports)
-        sent_tp[name] = bot.now()
+        session.server.command("tp {} {} {} {}".format(name, *hop))
+        bot.follow_tp(mark, hop)
+        bot.wait_view(expected_view(hop, session.sendable))
+        mark = len(bot.teleports)
+        sent = bot.now()
         session.server.command("tp {} {} {} {}".format(name, *start))
         bot.follow_tp(mark, start)
-    walk_from = {}
-    for bot, (name, start, _) in zip(bots, BOTS):
-        # A short tp keeps the view where it was, as any move.
-        walk_from[name] = moved_view(joined[name]["managed"], start)
-        expected = expected_view(walk_from[name], session.sendable)
+        walk_from[name] = moved_view((hop[0], hop[2]), start)
+        assert walk_from[name] == (start[0], start[2])
+        expected = expected_view(start, session.sendable)
         bot.wait_view(expected)
-        # The columns the start point added, from the tp to the last.
         have = bot.loaded()
-        new = [have[c] for c in expected if have[c] > sent_tp[name]]
+        new = [have[c] for c in expected if have[c] > sent]
         views[name] = {"new_columns": len(new),
-                       "after_tp_ms": round((max(new) - sent_tp[name]) * 1000) if new else 0}
+                       "after_tp_ms": round((max(new) - sent) * 1000) if new else 0}
+    return walk_from, views
 
-    digger, watchers = bots[0], bots[1:]
-    before = {bot.name: len(bot.changes()) for bot in watchers}
-    digger.dig(0, DIG)
-    time.sleep(1.2)                       # grass by hand: 18 ticks
-    sent = time.monotonic()
-    digger.dig(2, DIG)
-    seen = {}
-    deadline = time.monotonic() + 5
-    while len(seen) < len(watchers) and time.monotonic() < deadline:
-        for bot in watchers:
-            for t, at, value in bot.changes()[before[bot.name]:]:
-                if at == DIG and value == 0 and bot.name not in seen:
-                    seen[bot.name] = round((bot.started + t - sent) * 1000)
-        time.sleep(0.01)
-    print(f"[{args.server}] dig seen by {sorted(seen)}", flush=True)
 
-    walk_start = {bot.name: bot.now() for bot in bots}
+def walk_all(bots):
+    """Every bot walks its route at once. ({name: walk}, {name: error})."""
     walks, walk_errors, threads = {}, {}, []
 
     def walk(bot, end):
@@ -563,23 +623,123 @@ def run(args):
     for thread in threads:
         thread.join()
     time.sleep(3)                         # the last columns of the walk
+    return walks, walk_errors
+
+
+def route_columns(sendable=None):
+    """Every column in view on the routes, from the start points to the
+    ends, and those of them not in `sendable`."""
+    out = set()
+    for _, start, end in BOTS:
+        for k in range(0, 101):
+            x = start[0] + (end[0] - start[0]) * k / 100
+            z = start[2] + (end[2] - start[2]) * k / 100
+            out |= view_of(chunk_of(x, z))
+        for dx, dz in ((HOP, 0), (-HOP, 0), (0, HOP), (0, -HOP)):
+            out |= view_of(chunk_of(start[0] + dx, start[2] + dz))
+    return out, (set() if sendable is None else out - sendable)
+
+
+def prepare(args):
+    """Lets vanilla light every chunk on the routes, so that Ferrite sends
+    the same columns as vanilla: the world of D10 has unlit chunks
+    (``LightPopulated`` 0) next to the south route, and Ferrite cannot light
+    them before D12. The bots are placed and walk as in ``run``; nothing is
+    dug. The players' files are not kept, so that the bots join at spawn."""
+    sys.stdout.reconfigure(encoding="utf-8")
+    if args.out.exists():
+        raise SystemExit(f"{args.out} exists")
+    work = Path(tempfile.mkdtemp(prefix="ferrite-d11-prep-"))
+    world = work / "world"
+    shutil.copytree(args.world, world)
+    _, dark = route_columns(populated(world))
+    print(f"unlit or unpopulated on the routes: {len(dark)}", flush=True)
+    args.server = "vanilla"
+    session = Session(args, world)
+    session.start()
+    bots, joined = join_all(session)
+    to_starts(session, bots, joined)
+    walks, walk_errors = walk_all(bots)
+    if walk_errors:
+        raise SystemExit(f"walk errors: {walk_errors}")
+    # Vanilla lit them as they came into view, but chunks of the spawn area
+    # stay loaded and are written only once changed: a block at the top,
+    # put and taken away, makes vanilla write them (the blocks stay as they
+    # were).
+    for cx, cz in sorted(dark):
+        for block in ("minecraft:stone", "minecraft:air"):
+            session.server.command(f"setblock {cx * 16 + 8} 255 {cz * 16 + 8} {block}")
+    time.sleep(1)
+    mark = len(session.server.log)
+    session.server.command("save-all")
+    wait_log(session.server, "Saved the world", start=mark)
+    leave_all(session, bots)
+    session.stop()
+    for name in ("playerdata", "stats"):
+        shutil.rmtree(world / name, ignore_errors=True)
+    _, dark = route_columns(populated(world))
+    if dark:
+        raise SystemExit(f"still unlit on the routes: {sorted(dark)}")
+    shutil.copytree(world, args.out)
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"every column on the routes is lit: {args.out}")
+    return 0
+
+
+def run(args):
+    sys.stdout.reconfigure(encoding="utf-8")
+    if args.chunk_delay and args.server != "ferrite":
+        raise SystemExit("--chunk-delay is for Ferrite only")
+    work = Path(tempfile.mkdtemp(prefix="ferrite-d11-"))
+    world = work / "world"
+    shutil.copytree(args.world, world)
+    session = Session(args, world)
+    result = {"server": args.server, "io_threads": args.io_threads if args.server == "ferrite" else None,
+              "chunk_delay": args.chunk_delay, "view_distance": VIEW, "bots": len(BOTS)}
+
+    # Run 1: join, start points, dig, walk, save, leave, stop.
+    session.start()
+    bots, joined = join_all(session)
+    print(f"[{args.server}] joined", flush=True)
+    walk_from, views = to_starts(session, bots, joined, DELAYED if args.chunk_delay else None)
+
+    digger, watchers = bots[0], bots[1:]
+    before = {bot.name: len(bot.changes()) for bot in watchers}
+    digger.dig(0, DIG)
+    time.sleep(1.2)                       # grass by hand: 18 ticks
+    sent = time.monotonic()
+    digger.dig(2, DIG)
+    seen = {}
+    deadline = time.monotonic() + 5
+    while len(seen) < len(watchers) and time.monotonic() < deadline:
+        for bot in watchers:
+            for t, at, value in bot.changes()[before[bot.name]:]:
+                if at == DIG and value == 0 and bot.name not in seen:
+                    seen[bot.name] = round((bot.started + t - sent) * 1000)
+        time.sleep(0.01)
+    print(f"[{args.server}] dig seen by {sorted(seen)}", flush=True)
+
+    walk_start = {bot.name: bot.now() for bot in bots}
+    walks, walk_errors = walk_all(bots)
     print(f"[{args.server}] walked {walks}", flush=True)
 
     if walk_errors:
         print(f"[{args.server}] walk errors {walk_errors}", flush=True)
-    skip = {DELAYED} if args.server == "ferrite" else set()
+    skip = {DELAYED} if args.chunk_delay else set()
     lags, walk_columns, delayed, entered = [], {}, None, None
     for bot in bots:
-        bot_lags, required, missing = chunk_lag(bot, walk_start[bot.name], walk_from[bot.name],
-                                                session.sendable, skip)
-        lags += bot_lags.values()
-        slowest = sorted(bot_lags.items(), key=lambda item: -item[1])[:5]
-        walk_columns[bot.name] = {"required": required, "missing": missing,
+        walked = chunk_lag(bot, walk_start[bot.name], walk_from[bot.name], session.sendable, skip)
+        lags += walked["lags"].values()
+        slowest = sorted(walked["lags"].items(), key=lambda item: -item[1])[:5]
+        walk_columns[bot.name] = {"required": walked["required"], "missing": walked["missing"],
+                                  "not_sendable": walked["excluded"], "early": walked["early"],
                                   "slowest_ms": [[*c, ms] for c, ms in slowest]}
     reached = {bot.name: bot.at == end for bot, (_, _, end) in zip(bots, BOTS)}
-    if args.server == "ferrite":
+    if args.chunk_delay:
         east = bots[0]
-        delayed = east.columns()[0].get(DELAYED)
+        delayed = next((t for t, packet_id, payload in list(east.frames)
+                        if t > walk_start[east.name]
+                        and DELAYED in columns_of(packet_id, payload)[0]), None)
         # The first position inside the delayed column the server kept.
         last = walks.get(east.name, {}).get("last_correction") or 0.0
         entered = next((t for t, x, z in east.path
@@ -634,12 +794,18 @@ def run(args):
         "walks_finished": not walk_errors and len(walks) == len(BOTS),
         "every_bot_at_its_end": all(reached.values()),
         "walk_columns_all_came": all(not v["missing"] for v in walk_columns.values()),
+        # The same columns as vanilla: none left out as unlit (see `prepare`).
+        "walk_columns_all_sendable": all(not v["not_sendable"] for v in walk_columns.values()),
+        "walk_history_consistent": all(not v["early"] for v in walk_columns.values()),
         "back_where_stopped": len(back) == len(BOTS) and all(back.values()),
         "block_air_after_restart": len(block) == len(BOTS)
         and all(tuple(v) == (0, 0) for v in block.values()),
         "logs_clean": not result["run1"]["flagged"] and not result["run2"]["flagged"],
     }
-    if args.server == "ferrite":
+    if not args.chunk_delay:
+        # The common load: nobody is held, on either server.
+        checks["no_corrections"] = all(v["corrections"] == 0 for v in walks.values())
+    else:
         held = walks.get("D11Bot1", {})
         checks["east_bot_held"] = held.get("corrections", 0) > 0
         checks["delayed_column_came"] = delayed is not None
@@ -680,7 +846,9 @@ def report(args):
     rows = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.results]
 
     def label(r):
-        return "vanilla 1.7.10" if r["server"] == "vanilla" else f"Ferrite, {r['io_threads']} I/O"
+        if r["server"] == "vanilla":
+            return "vanilla 1.7.10"
+        return f"Ferrite, {r['io_threads']} I/O" + (", delayed chunk" if r.get("chunk_delay") else "")
 
     def us(series):
         return f"{series['p50']/1000:.2f} / {series['p95']/1000:.2f} / {series['p99']/1000:.2f}"
@@ -739,9 +907,17 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--ferrite", type=Path, default=Path("target/release/ferrite-server.exe"))
     p.add_argument("--io-threads", type=int, default=1)
+    p.add_argument("--chunk-delay", action="store_true",
+                   help=f"Ferrite: delay column {DELAYED} by {DELAY_MS} ms on the walk (the hold)")
     p.add_argument("--stand", type=Path, default=Path.home() / "Documents" / "ferrite-reference")
     p.add_argument("--agent", type=Path, default=Path(".local/d11/tick-agent.jar"))
     p.set_defaults(func=run)
+    p = sub.add_parser("prepare")
+    p.add_argument("--world", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--stand", type=Path, default=Path.home() / "Documents" / "ferrite-reference")
+    p.add_argument("--agent", type=Path, default=Path(".local/d11/tick-agent.jar"))
+    p.set_defaults(func=prepare)
     p = sub.add_parser("report")
     p.add_argument("results", nargs="+")
     p.set_defaults(func=report)
