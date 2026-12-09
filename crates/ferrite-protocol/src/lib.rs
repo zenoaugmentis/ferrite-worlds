@@ -7,6 +7,7 @@
 
 mod error;
 mod frame;
+pub mod interact;
 mod json;
 pub mod legacy;
 pub mod packets;

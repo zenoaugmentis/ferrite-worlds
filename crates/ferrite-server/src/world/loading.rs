@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,16 @@ struct Request {
     id: u64,
 }
 
+/// Work for the I/O thread, done in the order it was queued: a chunk
+/// written before it is read again is read as written (D10).
+enum Job {
+    Read(Request),
+    /// Write this version of the chunk; the result goes back with its id.
+    Write(ChunkKey, u64, Arc<Chunk>),
+    /// Answered once every job before it is done.
+    Flush(Sender<()>),
+}
+
 struct Completion {
     request: Request,
     result: io::Result<Option<Chunk>>,
@@ -52,9 +62,30 @@ struct Entry {
     state: ChunkState,
 }
 
+/// The last version of a chunk sent to be written, until the I/O thread
+/// confirms it. A failed write stays here: it is written again on the next
+/// save, and the chunk is read from here, not from the older disk copy.
+struct Unsaved {
+    id: u64,
+    chunk: Arc<Chunk>,
+    error: Option<String>,
+}
+
+/// A chunk that could not be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveFailure {
+    pub key: ChunkKey,
+    pub error: String,
+}
+
+type WriteResult = (ChunkKey, u64, io::Result<()>);
+
 pub struct ChunkLoader {
-    requests: SyncSender<Request>,
+    jobs: Sender<Job>,
     completions: Receiver<Completion>,
+    written: Receiver<WriteResult>,
+    unsaved: HashMap<ChunkKey, Unsaved>,
+    next_write: u64,
     entries: HashMap<ChunkKey, Entry>,
     capacity: usize,
     outstanding: usize,
@@ -66,14 +97,27 @@ pub struct ChunkLoader {
 
 impl ChunkLoader {
     pub fn new(world: WorldReader, capacity: usize) -> io::Result<Self> {
-        Self::with_reader(capacity, move |key| {
-            world.read_chunk(key.dimension, key.x, key.z)
-        })
+        let world = Arc::new(world);
+        let writer = Arc::clone(&world);
+        Self::with_io(
+            capacity,
+            move |key| world.read_chunk(key.dimension, key.x, key.z),
+            move |key, chunk| writer.write_chunk(key.dimension, key.x, key.z, chunk),
+        )
     }
 
+    #[cfg(test)]
     fn with_reader(
         capacity: usize,
+        read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::with_io(capacity, read, |_, _| Ok(()))
+    }
+
+    fn with_io(
+        capacity: usize,
         mut read: impl FnMut(ChunkKey) -> io::Result<Option<Chunk>> + Send + 'static,
+        mut write: impl FnMut(ChunkKey, &Chunk) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         if capacity == 0 {
             return Err(io::Error::new(
@@ -82,24 +126,43 @@ impl ChunkLoader {
             ));
         }
 
-        let (requests, jobs) = mpsc::sync_channel::<Request>(capacity);
-        // Every completion still counts against capacity until publish_ready drains it.
+        // Reads are limited by `outstanding`: every completion still counts
+        // against capacity until publish_ready drains it. Writes are not
+        // limited; they must never be dropped.
+        let (jobs, queue) = mpsc::channel::<Job>();
         let (completed, completions) = mpsc::channel();
+        let (wrote, written) = mpsc::channel::<WriteResult>();
 
         thread::Builder::new()
-            .name("ferrite-chunk-reader".into())
+            .name("ferrite-chunk-io".into())
             .spawn(move || {
-                for request in jobs {
-                    let result = read(request.key);
-                    if completed.send(Completion { request, result }).is_err() {
-                        break;
+                for job in queue {
+                    match job {
+                        Job::Read(request) => {
+                            let result = read(request.key);
+                            if completed.send(Completion { request, result }).is_err() {
+                                break;
+                            }
+                        }
+                        Job::Write(key, id, chunk) => {
+                            let result = write(key, &chunk);
+                            if wrote.send((key, id, result)).is_err() {
+                                break;
+                            }
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
                     }
                 }
             })?;
 
         Ok(Self {
-            requests,
+            jobs,
             completions,
+            written,
+            unsaved: HashMap::new(),
+            next_write: 0,
             entries: HashMap::new(),
             capacity,
             outstanding: 0,
@@ -126,34 +189,140 @@ impl ChunkLoader {
         if self.entries.contains_key(&key) {
             return Ok(RequestStatus::AlreadyRequested);
         }
+        // A version not confirmed on disk is newer than the disk copy.
+        if let Some(unsaved) = self.unsaved.get(&key) {
+            let state = ChunkState::Ready(Arc::clone(&unsaved.chunk));
+            let request_id = self.next_id;
+            self.next_id += 1;
+            self.entries.insert(key, Entry { request_id, state });
+            return Ok(RequestStatus::Queued);
+        }
         if self.outstanding == self.capacity {
             return Ok(RequestStatus::QueueFull);
         }
 
         let id = self.next_id;
-        match self.requests.try_send(Request { key, id }) {
-            Ok(()) => {
-                self.next_id += 1;
-                self.outstanding += 1;
-                self.entries.insert(
-                    key,
-                    Entry {
-                        request_id: id,
-                        state: ChunkState::Loading,
-                    },
-                );
-                Ok(RequestStatus::Queued)
-            }
-            Err(TrySendError::Full(_)) => Ok(RequestStatus::QueueFull),
-            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "chunk reader stopped",
-            )),
-        }
+        self.jobs
+            .send(Job::Read(Request { key, id }))
+            .map_err(|_| stopped())?;
+        self.next_id += 1;
+        self.outstanding += 1;
+        self.entries.insert(
+            key,
+            Entry {
+                request_id: id,
+                state: ChunkState::Loading,
+            },
+        );
+        Ok(RequestStatus::Queued)
     }
 
     pub fn state(&self, key: ChunkKey) -> Option<&ChunkState> {
         self.entries.get(&key).map(|entry| &entry.state)
+    }
+
+    /// The loaded chunk, to change. A copy still on its way to a player
+    /// keeps the old contents (copy on write).
+    pub fn chunk_mut(&mut self, key: ChunkKey) -> Option<&mut Chunk> {
+        match self.entries.get_mut(&key) {
+            Some(Entry {
+                state: ChunkState::Ready(chunk),
+                ..
+            }) => Some(Arc::make_mut(chunk)),
+            _ => None,
+        }
+    }
+
+    /// Queues the loaded chunk to be written to its region file. Reads
+    /// queued later see it. It counts as unsaved until the write succeeds.
+    pub fn save(&mut self, key: ChunkKey) -> io::Result<bool> {
+        let Some(ChunkState::Ready(chunk)) = self.state(key) else {
+            return Ok(false);
+        };
+        let chunk = Arc::clone(chunk);
+        self.write(key, chunk)?;
+        Ok(true)
+    }
+
+    fn write(&mut self, key: ChunkKey, chunk: Arc<Chunk>) -> io::Result<()> {
+        let id = self.next_write;
+        self.next_write += 1;
+        self.jobs
+            .send(Job::Write(key, id, Arc::clone(&chunk)))
+            .map_err(|_| stopped())?;
+        self.unsaved.insert(
+            key,
+            Unsaved {
+                id,
+                chunk,
+                error: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Writes again every chunk whose last write failed.
+    pub fn retry_failed(&mut self) -> io::Result<()> {
+        let mut failed: Vec<(ChunkKey, Arc<Chunk>)> = self
+            .unsaved
+            .iter()
+            .filter(|(_, unsaved)| unsaved.error.is_some())
+            .map(|(key, unsaved)| (*key, Arc::clone(&unsaved.chunk)))
+            .collect();
+        failed.sort_unstable_by_key(|(key, _)| (key.x, key.z));
+        for (key, chunk) in failed {
+            self.write(key, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the results of finished writes; returns the writes that failed
+    /// since the last call. Superseded versions are ignored.
+    pub fn poll_writes(&mut self) -> Vec<SaveFailure> {
+        let mut failures = Vec::new();
+        while let Ok((key, id, result)) = self.written.try_recv() {
+            let Some(unsaved) = self.unsaved.get_mut(&key) else {
+                continue;
+            };
+            if unsaved.id != id {
+                continue;
+            }
+            match result {
+                Ok(()) => {
+                    self.unsaved.remove(&key);
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    failures.push(SaveFailure {
+                        key,
+                        error: error.clone(),
+                    });
+                    unsaved.error = Some(error);
+                }
+            }
+        }
+        failures
+    }
+
+    /// Waits until every queued read and write is done; returns every chunk
+    /// whose last write failed (they stay queued for the next save).
+    pub fn flush(&mut self) -> io::Result<Vec<SaveFailure>> {
+        let (done, wait) = mpsc::channel();
+        self.jobs.send(Job::Flush(done)).map_err(|_| stopped())?;
+        wait.recv().map_err(|_| stopped())?;
+        self.poll_writes();
+        let mut failed: Vec<SaveFailure> = self
+            .unsaved
+            .iter()
+            .filter_map(|(key, unsaved)| {
+                unsaved.error.as_ref().map(|error| SaveFailure {
+                    key: *key,
+                    error: error.clone(),
+                })
+            })
+            .collect();
+        failed.sort_unstable_by_key(|failure| (failure.key.x, failure.key.z));
+        Ok(failed)
     }
 
     pub fn unload(&mut self, key: ChunkKey) {
@@ -196,6 +365,10 @@ impl ChunkLoader {
     }
 }
 
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "chunk I/O thread stopped")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +394,8 @@ mod tests {
             dimension: key.dimension,
             terrain_populated: true,
             light_populated: true,
+            level_rest: Default::default(),
+            root_rest: Default::default(),
         }
     }
 
@@ -289,6 +464,55 @@ mod tests {
         release_tx.send(()).unwrap();
         drain(&mut loader);
         assert!(matches!(loader.state(FIRST), Some(ChunkState::Ready(_))));
+    }
+
+    #[test]
+    fn failed_write_is_kept_read_back_and_retried() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let failing = Arc::new(AtomicBool::new(true));
+        let fail = Arc::clone(&failing);
+        let mut loader = ChunkLoader::with_io(
+            4,
+            |key| Ok(Some(empty_chunk(key))),
+            move |_, _| {
+                if fail.load(Ordering::SeqCst) {
+                    Err(io::Error::other("disk full"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(loader.request(FIRST).unwrap(), RequestStatus::Queued);
+        drain(&mut loader);
+        loader
+            .chunk_mut(FIRST)
+            .unwrap()
+            .set_block(0, 10, 0, 1, 0)
+            .unwrap();
+        assert!(loader.save(FIRST).unwrap());
+        let failed = loader.flush().unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].key, FIRST);
+        assert!(failed[0].error.contains("disk full"));
+
+        // Out of memory and back: the unsaved version, not the disk copy.
+        loader.unload(FIRST);
+        assert_eq!(loader.request(FIRST).unwrap(), RequestStatus::Queued);
+        assert!(matches!(
+            loader.state(FIRST),
+            Some(ChunkState::Ready(chunk)) if chunk.block(0, 10, 0).unwrap().id == 1
+        ));
+        // Still failing: reported again. Then the disk recovers.
+        loader.retry_failed().unwrap();
+        assert_eq!(loader.flush().unwrap().len(), 1);
+        failing.store(false, Ordering::SeqCst);
+        loader.retry_failed().unwrap();
+        assert!(loader.flush().unwrap().is_empty());
+        loader.unload(FIRST);
+        loader.request(FIRST).unwrap();
+        assert!(matches!(loader.state(FIRST), Some(ChunkState::Loading)));
+        drain(&mut loader);
     }
 
     #[test]
