@@ -27,11 +27,13 @@ use ferrite_protocol::play::{MAX_BULK_COLUMNS, PlayerMovement, PlayerPosition};
 use ferrite_server::metrics::SessionMetrics;
 use ferrite_server::world::collision::BlockView;
 use ferrite_server::world::interact::{self, DIG_REACH_SQ, EARLY_FINISH, PLACE_REACH_SQ};
+use ferrite_server::world::light::{self, Chunks, Kind, Light};
 use ferrite_server::world::loading::{ChunkKey, ChunkLoader, ChunkState, RequestStatus};
 use ferrite_server::world::movement::{Correction, MovePacket, Mover, Outcome, Rules};
 use ferrite_server::world::player_data::{PlayerData, PlayerFiles};
 use ferrite_server::world::spawn::{SpawnRandom, fuzz_radius, spawn_y};
-use ferrite_server::world::{Dimension, LevelInfo, blocks};
+use ferrite_server::world::ticks::{self, JavaRandom, ScheduledTicks, UpdateLcg};
+use ferrite_server::world::{Chunk, Dimension, LevelInfo, blocks, save_level_time};
 use tokio::sync::mpsc::Sender as Outbox;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
@@ -238,6 +240,31 @@ fn write_player(
     files.save(uuid, data).map_err(|error| error.to_string())
 }
 
+/// The world's clock as the network threads read it: a joining player gets
+/// it right after Spawn Position, before its position, as vanilla's
+/// `initializeConnectionToPlayer` sends it.
+pub struct Clock {
+    age: std::sync::atomic::AtomicI64,
+    day: std::sync::atomic::AtomicI64,
+    daylight_cycle: bool,
+}
+
+impl Clock {
+    fn set(&self, age: i64, day: i64) {
+        self.age.store(age, std::sync::atomic::Ordering::Relaxed);
+        self.day.store(day, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// S→C Time Update with the clock as it is now.
+    pub fn frame(&self) -> Vec<u8> {
+        ferrite_protocol::play::encode_time_update(
+            self.age.load(std::sync::atomic::Ordering::Relaxed),
+            self.day.load(std::sync::atomic::Ordering::Relaxed),
+            self.daylight_cycle,
+        )
+    }
+}
+
 pub struct Game {
     loader: ChunkLoader,
     files: PlayerFiles,
@@ -246,6 +273,26 @@ pub struct Game {
     unsaved_players: HashMap<String, UnsavedPlayer>,
     /// Loaded chunks changed since they were last saved.
     dirty: HashSet<(i32, i32)>,
+    /// Loaded chunks lit for the first time and not otherwise changed:
+    /// written when they leave memory, not by `save-all` (as vanilla).
+    lit: HashSet<(i32, i32)>,
+    /// Vanilla's light engine for the Overworld (D13).
+    light: Light,
+    /// The world's clock (D13): age (`Time`) and time of day (`DayTime`).
+    time: i64,
+    day_time: i64,
+    clock: Arc<Clock>,
+    /// Scheduled block updates (D13).
+    scheduled: ScheduledTicks,
+    /// `updateLCG` and `World.rand`, seeded from the world seed.
+    lcg: UpdateLcg,
+    world_random: JavaRandom,
+    /// `ambientTickCountdown`: ticks until cave sounds are tried.
+    ambient_countdown: i32,
+    /// Players in the order they entered the world (`playerEntities`).
+    entered: Vec<SessionId>,
+    /// `activeChunkSet` and its order.
+    active: light::ActiveChunks,
     level: LevelInfo,
     options: GameOptions,
     random: SpawnRandom,
@@ -358,6 +405,22 @@ impl ClientChunks {
     }
 }
 
+/// The loaded Overworld chunks, as the light engine reads and changes them.
+struct Loaded<'a>(&'a mut ChunkLoader);
+
+impl Chunks for Loaded<'_> {
+    fn chunk(&self, x: i32, z: i32) -> Option<&Chunk> {
+        match self.0.state(overworld(x, z)) {
+            Some(ChunkState::Ready(chunk)) => Some(chunk),
+            _ => None,
+        }
+    }
+
+    fn chunk_mut(&mut self, x: i32, z: i32) -> Option<&mut Chunk> {
+        self.0.chunk_mut(overworld(x, z))
+    }
+}
+
 /// Blocks a player may be checked against: loaded and written to them.
 struct PlayerView<'a> {
     loader: &'a ChunkLoader,
@@ -395,6 +458,21 @@ impl Game {
             files: PlayerFiles::new(&options.world_dir),
             unsaved_players: HashMap::new(),
             dirty: HashSet::new(),
+            lit: HashSet::new(),
+            light: Light::new(true),
+            time: level.time,
+            day_time: level.day_time,
+            clock: Arc::new(Clock {
+                age: level.time.into(),
+                day: level.day_time.into(),
+                daylight_cycle: level.daylight_cycle,
+            }),
+            scheduled: ScheduledTicks::default(),
+            lcg: UpdateLcg::new(JavaRandom::new(level.seed).next_int()),
+            world_random: JavaRandom::new(level.seed ^ 0x5eed),
+            ambient_countdown: 0,
+            entered: Vec::new(),
+            active: light::ActiveChunks::default(),
             level,
             random: SpawnRandom::from_clock(),
             requests,
@@ -408,6 +486,11 @@ impl Game {
         }
     }
 
+    /// The clock for the network threads.
+    pub fn clock(&self) -> Arc<Clock> {
+        Arc::clone(&self.clock)
+    }
+
     /// What the session measured so far (D11), with `--metrics`.
     pub fn metrics(&self) -> Option<&SessionMetrics> {
         self.metrics.as_ref()
@@ -417,6 +500,21 @@ impl Game {
     pub fn tick(&mut self, publish_budget: usize) {
         let started = Instant::now();
         self.tick += 1;
+        if self.tick == 1 {
+            // World's constructor: rand.nextInt(12000).
+            self.ambient_countdown = self.world_random.next_int_below(12000);
+        }
+        // MinecraftServer.updateTimeLightAndEntities: the clock goes out
+        // every 20 ticks, before the world ticks.
+        if self.tick.is_multiple_of(20) {
+            let frame = self.time_frame();
+            for player in self.players.values() {
+                let _ = player.outbox.try_send(Outgoing::Frames(frame.clone()));
+            }
+        }
+        // Vanilla ticks the world before it reads the clients' packets and
+        // the console.
+        self.tick_world();
         while let Ok(request) = self.requests.try_recv() {
             match request {
                 WorldRequest::Join {
@@ -442,7 +540,9 @@ impl Game {
                 WorldRequest::Console(line) => self.console(&line),
             }
         }
-        self.loader.publish_ready(publish_budget);
+        for key in self.loader.publish_ready(publish_budget) {
+            self.chunk_loaded(key);
+        }
         // Failed writes stay unsaved in the loader and are retried by the
         // next save; report them as they come.
         for failure in self.loader.poll_writes() {
@@ -457,6 +557,193 @@ impl Game {
             self.save(false);
         }
         self.measure(started);
+    }
+
+    /// The world's part of a tick (`WorldServer.tick`), D13: every active
+    /// chunk (`func_147456_g`) checks its light. Unloaded chunks within the
+    /// radius are skipped; vanilla would load them.
+    fn tick_world(&mut self) {
+        self.time += 1;
+        if self.level.daylight_cycle {
+            self.day_time += 1;
+        }
+        self.clock.set(self.time, self.day_time);
+        self.run_scheduled();
+
+        // func_147456_g: the active chunks, a light check near a player,
+        // then each chunk's sounds, light, weather and random ticks.
+        let placed: Vec<(f64, f64, f64)> = self
+            .entered
+            .iter()
+            .filter_map(|session| self.players.get(session)?.mover.as_ref())
+            .map(|mover| (mover.x, mover.y, mover.z))
+            .collect();
+        let active = self
+            .active
+            .update(placed.iter().map(|&(x, _, z)| (x, z)))
+            .to_vec();
+        if self.ambient_countdown > 0 {
+            self.ambient_countdown -= 1;
+        }
+        if !placed.is_empty() {
+            let (x, y, z) = placed[self.world_random.next_int_below(placed.len() as i32) as usize];
+            let mut near = |at: f64| at.floor() as i32 + self.world_random.next_int_below(11) - 5;
+            let (x, y, z) = (near(x), near(y), near(z));
+            self.light
+                .check_quietly(&mut Loaded(&mut self.loader), x, y, z);
+        }
+        for (cx, cz) in active {
+            // Vanilla loads an active chunk that is not loaded; this
+            // server leaves it out.
+            if Loaded(&mut self.loader).chunk(cx, cz).is_none() {
+                continue;
+            }
+            if self.ambient_countdown == 0 {
+                self.cave_sound(cx, cz, &placed);
+            }
+            self.light.tick_chunk(&mut Loaded(&mut self.loader), cx, cz);
+            // Lightning needs a thunderstorm, which this server has not.
+            self.world_random.next_int_below(100_000);
+            if self.world_random.next_int_below(16) == 0 {
+                // Ice and snow pick a column (D14 makes them form).
+                self.lcg.step();
+            }
+            let loaded = Loaded(&mut self.loader);
+            let chunk = loaded.chunk(cx, cz).expect("checked above");
+            for section in chunk.random_tick_sections() {
+                for _ in 0..ticks::RANDOM_TICKS_PER_SECTION {
+                    let (x, y, z) = self.lcg.pick();
+                    let id = chunk.block_id(x, section * 16 + y, z);
+                    // A block that ticks randomly reacts here (D14).
+                    let _ = blocks::ticks_randomly(id);
+                }
+            }
+        }
+        self.dirty.extend(self.light.modified.drain(..));
+        self.lit.extend(self.light.lit.drain(..));
+    }
+
+    /// `World.func_147467_a`: in a dark, empty cell of the chunk near a
+    /// player (but not within 2 blocks), a cave sound, then a pause of
+    /// 6000..18000 ticks.
+    fn cave_sound(&mut self, cx: i32, cz: i32, players: &[(f64, f64, f64)]) {
+        let k = self.lcg.step();
+        let (x, z, y) = (cx * 16 + (k & 15), cz * 16 + (k >> 8 & 15), k >> 16 & 127);
+        let world = Loaded(&mut self.loader);
+        let id = light::block(&world, x, y, z);
+        let air = id == 0 || blocks::info(id).is_none();
+        if !air {
+            return;
+        }
+        let full = light::saved(&world, Kind::Sky, x, y, z).max(light::saved(
+            &world,
+            Kind::Block,
+            x,
+            y,
+            z,
+        ));
+        if i32::from(full) > self.world_random.next_int_below(8)
+            || light::saved(&world, Kind::Sky, x, y, z) > 0
+        {
+            return;
+        }
+        let (sx, sy, sz) = (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5);
+        let distance = |&(px, py, pz): &(f64, f64, f64)| {
+            (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2)
+        };
+        // getClosestPlayer within 8: the first of the nearest.
+        let closest = players.iter().map(distance).filter(|&d| d < 64.0).fold(
+            None,
+            |best: Option<f64>, d| match best {
+                Some(b) if b <= d => Some(b),
+                _ => Some(d),
+            },
+        );
+        if closest.is_none_or(|d| d <= 4.0) {
+            return;
+        }
+        let pitch = 0.8 + self.world_random.next_float() * 0.2;
+        let frame = ferrite_protocol::play::encode_sound_effect(
+            "ambient.cave.cave",
+            sx,
+            sy,
+            sz,
+            0.7,
+            pitch,
+        );
+        for player in self.players.values() {
+            if let Some(mover) = &player.mover
+                && distance(&(mover.x, mover.y, mover.z)) < 16.0 * 16.0
+            {
+                let _ = player.outbox.try_send(Outgoing::Frames(frame.clone()));
+            }
+        }
+        self.ambient_countdown = self.world_random.next_int_below(12000) + 6000;
+    }
+
+    /// `WorldServer.tickUpdates`: the scheduled updates due now, at most
+    /// 1000. An update whose block is still there runs it (D14 gives the
+    /// blocks their reactions); one in an unloaded chunk is dropped, as
+    /// vanilla's reschedule there finds no chunk.
+    fn run_scheduled(&mut self) {
+        for update in self.scheduled.take_due(self.time) {
+            let world = Loaded(&mut self.loader);
+            let (x, y, z) = (update.x, update.y, update.z);
+            if !(0..256).contains(&y) || world.chunk(x >> 4, z >> 4).is_none() {
+                continue;
+            }
+            let id = light::block(&world, x, y, z);
+            if id != 0 && blocks::info(id).is_some() && blocks::same_block(id, update.block) {
+                // The block's updateTick (D14).
+            }
+        }
+    }
+
+    /// A chunk read from disk: its `TileTicks` join the queue, as vanilla's
+    /// `func_147446_b` loads them.
+    fn chunk_loaded(&mut self, key: ChunkKey) {
+        if key.dimension != Dimension::Overworld {
+            return;
+        }
+        let Some(chunk) = self.loader.chunk_mut(key) else {
+            return;
+        };
+        for tick in chunk.take_tile_ticks() {
+            self.scheduled.schedule(
+                (tick.x, tick.y, tick.z),
+                tick.block,
+                tick.t,
+                tick.p,
+                self.time,
+            );
+        }
+    }
+
+    /// Queues the chunk's write with the scheduled updates of its area.
+    /// Returns whether the file's `TileTicks` would change.
+    fn refresh_tile_ticks(&mut self, (x, z): (i32, i32)) -> bool {
+        let list = self.scheduled.for_chunk(x, z, self.time);
+        self.loader
+            .chunk_mut(overworld(x, z))
+            .is_some_and(|chunk| chunk.set_tile_ticks(list))
+    }
+
+    /// S→C Time Update with the world's clock.
+    fn time_frame(&self) -> Vec<u8> {
+        self.clock.frame()
+    }
+
+    /// `World.notifyBlocksOfNeighborChange`: the six neighbours of a
+    /// changed block hear of it in vanilla's order; each loaded one reacts
+    /// (D14 gives blocks their reactions).
+    fn notify_neighbors(&mut self, x: i32, y: i32, z: i32) {
+        for (nx, ny, nz) in ticks::neighbors(x, y, z) {
+            let world = Loaded(&mut self.loader);
+            if !(0..256).contains(&ny) || world.chunk(nx >> 4, nz >> 4).is_none() {
+                continue;
+            }
+            // onNeighborBlockChange of light::block(&world, nx, ny, nz) (D14).
+        }
     }
 
     /// Records this tick's time, the queues and the finished reads.
@@ -494,9 +781,15 @@ impl Game {
             println!("Saving chunks failed: {error}");
             ok = false;
         }
+        // saveLevel comes first, then the chunks.
+        if let Err(error) = save_level_time(&self.options.world_dir, self.time, self.day_time) {
+            println!("Saving level.dat failed: {error}");
+            ok = false;
+        }
         let mut dirty: Vec<(i32, i32)> = self.dirty.drain().collect();
         dirty.sort_unstable();
         for (x, z) in dirty {
+            self.refresh_tile_ticks((x, z));
             if let Err(error) = self.loader.save(overworld(x, z)) {
                 println!("Saving chunk ({x}, {z}) failed: {error}");
                 // Still changed: the next save tries again.
@@ -650,6 +943,7 @@ impl Game {
             player.managed = (x, z);
             player.mover = Some(mover);
             self.players.insert(session, player);
+            self.entered.push(session);
             self.send_position(session);
             self.recentre(session, true);
             return;
@@ -664,9 +958,11 @@ impl Game {
         }
         player.phase = Phase::Placing { x, z };
         self.players.insert(session, player);
+        self.entered.push(session);
     }
 
     fn leave(&mut self, session: SessionId) {
+        self.entered.retain(|other| *other != session);
         let saved = self.save_player(session);
         if let Some(player) = self.players.remove(&session) {
             if !saved {
@@ -693,8 +989,12 @@ impl Game {
             if *count == 0 {
                 self.viewers.remove(&chunk);
                 // A changed chunk is written before it leaves memory; a
-                // later read is queued after the write.
-                if self.dirty.remove(&chunk)
+                // later read is queued after the write. Vanilla writes every
+                // chunk it unloads; unchanged ones are the same on disk,
+                // except for a first lighting.
+                let lit = self.lit.remove(&chunk);
+                let ticks = self.refresh_tile_ticks(chunk);
+                if (self.dirty.remove(&chunk) || lit || ticks)
                     && let Err(error) = self.loader.save(overworld(chunk.0, chunk.1))
                 {
                     // The I/O thread is gone; keep the chunk in memory.
@@ -1381,100 +1681,25 @@ impl Game {
         }
     }
 
-    /// Stored (sky, block) light; above the world full sky, where nothing
-    /// is loaded none.
-    fn light_at(&self, x: i32, y: i32, z: i32) -> (u8, u8) {
-        if y >= 256 {
-            return (15, 0);
-        }
-        if y < 0 {
-            return (0, 0);
-        }
-        match self
-            .loader
-            .state(overworld(x.div_euclid(16), z.div_euclid(16)))
-        {
-            Some(ChunkState::Ready(chunk)) => chunk
-                .block(x.rem_euclid(16), y, z.rem_euclid(16))
-                .map_or((0, 0), |block| (block.sky_light, block.block_light)),
-            _ => (0, 0),
-        }
-    }
-
-    /// Changes a loaded block, updates the column's height map and light,
-    /// marks the chunk for saving and queues the change to every client
-    /// that has the column.
+    /// Changes a loaded block as vanilla's `World.setBlock`: the block, the
+    /// height map and light ([`Light::set_block`]), the chunk marked for
+    /// saving and the change queued to every client that has the column.
     fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> bool {
         let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        let (lx, lz) = (x.rem_euclid(16), z.rem_euclid(16));
-        let Some(chunk) = self.loader.chunk_mut(overworld(cx, cz)) else {
-            return false;
-        };
-        if chunk.block(lx, y, lz).map(|b| (b.id, b.meta)) == Some((id, meta)) {
-            return false;
-        }
-        if chunk.set_block(lx, y, lz, id, meta).is_none() {
+        let changed = self
+            .light
+            .set_block(&mut Loaded(&mut self.loader), (x, y, z), id, meta);
+        self.dirty.extend(self.light.modified.drain(..));
+        if !changed {
             return false;
         }
-        let (old, new) = chunk
-            .update_height(lx, lz, blocks::opacity)
-            .expect("local coordinates");
-        // Sky light of the column: open to the sky above the new height;
-        // cells newly in shade, and the changed cell, take it from their
-        // neighbours, top down.
-        for cell in new..old {
-            chunk.set_light(
-                lx,
-                cell,
-                lz,
-                15,
-                chunk.block(lx, cell, lz).map_or(0, |b| b.block_light),
-            );
-        }
-        let mut cells: Vec<i32> = (old..new).rev().collect();
-        if !cells.contains(&y) {
-            cells.push(y);
-        }
-        for cell in cells {
-            self.relight(x, cell, z, new);
-        }
-        self.dirty.insert((cx, cz));
         for player in self.players.values_mut() {
             if player.client.may_have((cx, cz)) && !player.changed.contains(&(x, y, z)) {
                 player.changed.push((x, y, z));
             }
         }
+        self.notify_neighbors(x, y, z);
         true
-    }
-
-    /// Light of one block from its own opacity and emission and its six
-    /// neighbours, one step (vanilla's `computeLightValue`). Light is not
-    /// spread further: full propagation is D13.
-    fn relight(&mut self, x: i32, y: i32, z: i32, height: i32) {
-        let Some((id, _)) = self.block_at(x, y, z) else {
-            return;
-        };
-        let opacity = blocks::opacity(id).max(1);
-        let emits = blocks::light(id);
-        let neighbours = [0, 1, 2, 3, 4, 5].map(|face| {
-            interact::offset(x, y, z, face).map_or((0, 0), |(nx, ny, nz)| self.light_at(nx, ny, nz))
-        });
-        let brightest = |pick: fn(&(u8, u8)) -> u8| neighbours.iter().map(pick).max().unwrap_or(0);
-        let (sky, block) = if opacity >= 15 {
-            (0, emits)
-        } else {
-            (
-                brightest(|light| light.0).saturating_sub(opacity),
-                emits.max(brightest(|light| light.1).saturating_sub(opacity)),
-            )
-        };
-        let sky = if y >= height { 15 } else { sky };
-        if let Some(chunk) = self
-            .loader
-            .chunk_mut(overworld(x.div_euclid(16), z.div_euclid(16)))
-        {
-            chunk.set_light(x.rem_euclid(16), y, z.rem_euclid(16), sky, block);
-        }
     }
 
     /// Sends this player the block as the server has it.
@@ -1849,6 +2074,10 @@ mod tests {
             game_type: 2, // no random offset
             generator_name: "flat".into(),
             hardcore: false,
+            time: 0,
+            day_time: 0,
+            daylight_cycle: true,
+            seed: 0,
         };
         let options = GameOptions {
             view_distance: 1,
