@@ -1018,8 +1018,9 @@ impl Game {
                     Some(ChunkState::Ready(chunk)) => {
                         spawn_y(chunk, x.rem_euclid(16), z.rem_euclid(16))
                     }
-                    // Vanilla would generate the chunk; without a generator
-                    // (D12) the stored spawn height is the best guess.
+                    // Missing: this world type is not generated yet (flat, large
+                    // biomes, amplified), or the read failed. The stored
+                    // spawn height is the fallback.
                     Some(ChunkState::Missing | ChunkState::Failed(_)) => self.level.spawn.1,
                     Some(ChunkState::Loading) => return,
                     None => {

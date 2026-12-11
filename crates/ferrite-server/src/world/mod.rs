@@ -1,10 +1,12 @@
 pub mod blocks;
 pub mod collision;
+pub mod generator;
 pub mod interact;
 pub mod light;
 pub mod loading;
 pub mod movement;
 pub mod player_data;
+pub mod random;
 mod region;
 pub mod spawn;
 pub mod tick;
@@ -371,6 +373,58 @@ impl Chunk {
             });
         }
         Ok(chunk)
+    }
+
+    /// A chunk from the world generator (D12), as vanilla's
+    /// `new Chunk(world, blocks, metadata, x, z)` and `generateSkylightMap`
+    /// make it: a section wherever a block is not air, the biomes, the
+    /// height map and sky light; neither populated nor lit. `blocks` and
+    /// `meta` are in the generator's layout, `(x * 16 + z) * 256 + y`.
+    pub fn generated(
+        dimension: Dimension,
+        x: i32,
+        z: i32,
+        blocks: &[u16],
+        meta: &[u8],
+        biomes: [u8; 256],
+    ) -> Self {
+        let mut level = Compound::new();
+        level.insert("xPos".into(), Value::Int(x));
+        level.insert("zPos".into(), Value::Int(z));
+        level.insert("LastUpdate".into(), Value::Long(0));
+        level.insert("TerrainPopulated".into(), Value::Byte(0));
+        level.insert("InhabitedTime".into(), Value::Long(0));
+        level.insert("Entities".into(), Value::List(Vec::new()));
+        level.insert("TileEntities".into(), Value::List(Vec::new()));
+        let mut chunk = Self {
+            sections: std::array::from_fn(|_| None),
+            biomes: Some(biomes),
+            dimension,
+            terrain_populated: false,
+            light_populated: false,
+            light: light::ChunkLight::new([0; 256]),
+            tile_ticks: Vec::new(),
+            stored_tile_ticks: false,
+            level_rest: level,
+            root_rest: Compound::new(),
+        };
+        for lx in 0..16 {
+            for lz in 0..16 {
+                let column = ((lx * 16 + lz) * 256) as usize;
+                for y in 0..256 {
+                    let id = blocks[column + y as usize];
+                    if id != 0 {
+                        chunk.set_block(lx, y, lz, id, meta[column + y as usize]);
+                    }
+                }
+            }
+        }
+        chunk.generate_skylight_map(dimension.has_sky());
+        // `ChunkProviderGenerate.provideChunk` calls `resetRelightChecks`.
+        // A chunk read from disk keeps the constructor's 4096 and is not
+        // checked again.
+        chunk.reset_relight_checks();
+        chunk
     }
 
     /// The chunk as uncompressed NBT for its region file: the tags read
