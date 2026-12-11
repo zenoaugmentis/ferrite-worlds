@@ -254,6 +254,7 @@ fn run(options: Options) -> io::Result<()> {
             level,
         },
         world: world_tx.clone(),
+        clock: game.clock(),
         shutdown,
     });
 

@@ -36,30 +36,39 @@ fn flat_section() -> Value {
     section(blocks)
 }
 
-/// Random block IDs: columns that zlib cannot shrink, to fill socket buffers.
+/// Random opaque blocks and metadata: columns that zlib cannot shrink, to
+/// fill socket buffers. The blocks neither emit nor pass light, so the
+/// stored light (none in the section) is what the server computes and its
+/// light checks find nothing to do (D13).
 fn noisy_section(seed: u64) -> Value {
+    // stone, dirt, cobblestone, planks, bedrock, ores, log, sponge, lapis,
+    // sandstone, wool, gold block: 16 opaque blocks without light.
+    const OPAQUE: [i8; 16] = [1, 3, 4, 5, 7, 14, 15, 16, 17, 19, 21, 22, 24, 35, 41, 42];
     let mut state = seed | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    };
     let blocks = (0..4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 24) as i8
-        })
+        .map(|_| OPAQUE[usize::from(next() & 15)])
         .collect();
-    section(blocks)
+    let data = (0..2048).map(|_| next() as i8).collect();
+    section_with(blocks, data, vec![0; 2048])
 }
 
 fn section(blocks: Vec<i8>) -> Value {
     let mut sky = vec![0i8; 2048];
     sky[512..].fill(-1); // 0xff: two nibbles of 15
+    section_with(blocks, vec![0; 2048], sky)
+}
+
+fn section_with(blocks: Vec<i8>, data: Vec<i8>, sky: Vec<i8>) -> Value {
     Value::Compound(HashMap::from([
         ("Y".into(), Value::Byte(0)),
         ("Blocks".into(), Value::ByteArray(ByteArray::new(blocks))),
-        (
-            "Data".into(),
-            Value::ByteArray(ByteArray::new(vec![0; 2048])),
-        ),
+        ("Data".into(), Value::ByteArray(ByteArray::new(data))),
         (
             "BlockLight".into(),
             Value::ByteArray(ByteArray::new(vec![0; 2048])),

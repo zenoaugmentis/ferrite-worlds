@@ -27,6 +27,11 @@ pub struct BlockInfo {
     pub activatable: bool,
     /// Has an item form.
     pub item: bool,
+    /// Ticks randomly (`getTickRandomly`), D13.
+    pub random_tick: bool,
+    /// The other block `Block.isEqualTo` takes for this one (the on and
+    /// off forms of repeaters, comparators and redstone torches).
+    pub same_as: Option<u16>,
 }
 
 type Table = (Vec<Option<BlockInfo>>, Vec<(&'static str, u16)>);
@@ -60,6 +65,8 @@ fn tables() -> &'static Table {
                 container: flag(10),
                 activatable: flag(11),
                 item: flag(12),
+                random_tick: flag(13),
+                same_as: fields[14].parse().ok(),
             });
         }
         (blocks, names)
@@ -90,6 +97,19 @@ pub fn light(id: u16) -> u8 {
     info(id).map_or(0, |info| info.light)
 }
 
+/// Whether random ticks pick this block (`Block.getTickRandomly`).
+pub fn ticks_randomly(id: u16) -> bool {
+    info(id).is_some_and(|info| info.random_tick)
+}
+
+/// `Block.isEqualTo`: the same block, or its other form. IDs vanilla does
+/// not register are air there.
+pub fn same_block(a: u16, b: u16) -> bool {
+    let known = |id| if info(id).is_some() { id } else { 0 };
+    let (a, b) = (known(a), known(b));
+    a == b || info(a).is_some_and(|info| info.same_as == Some(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +134,9 @@ mod tests {
         assert_eq!(id_by_name("minecraft:planks"), Some(5));
         assert_eq!(id_by_name("stone"), Some(1));
         assert_eq!(id_by_name("nope"), None);
+        assert!(ticks_randomly(2) && ticks_randomly(8) && ticks_randomly(11));
+        assert!(!ticks_randomly(1) && !ticks_randomly(9) && !ticks_randomly(3));
+        assert!(same_block(93, 94) && same_block(76, 75) && same_block(5, 5));
+        assert!(!same_block(8, 9) && same_block(0, 300));
     }
 }
