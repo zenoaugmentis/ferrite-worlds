@@ -164,12 +164,48 @@ pub struct ChunkLoader {
 impl ChunkLoader {
     /// A loader with `workers` I/O threads reading and writing `world`.
     pub fn new(world: WorldReader, capacity: usize, workers: usize) -> io::Result<Self> {
+        Self::open(world, capacity, workers, None)
+    }
+
+    /// As [`ChunkLoader::new`], and a missing Overworld chunk is generated
+    /// from `seed` (vanilla's `default` world type, D12). Each I/O thread
+    /// builds its own generator: the chunk depends only on the seed and its
+    /// coordinates, so the thread count and the request order do not change
+    /// it. The chunk is not populated and not lit, and it is not written:
+    /// a client still does not receive it, and the region file stays as it
+    /// was until population exists.
+    pub fn with_generator(
+        world: WorldReader,
+        capacity: usize,
+        workers: usize,
+        seed: i64,
+    ) -> io::Result<Self> {
+        Self::open(world, capacity, workers, Some(seed))
+    }
+
+    fn open(
+        world: WorldReader,
+        capacity: usize,
+        workers: usize,
+        seed: Option<i64>,
+    ) -> io::Result<Self> {
         let world = Arc::new(world);
         Self::with_workers(capacity, workers, |_| {
             let reader = Arc::clone(&world);
             let writer = Arc::clone(&world);
+            let generator = seed.map(super::generator::Generator::new);
             (
-                Box::new(move |key: ChunkKey| reader.read_chunk(key.dimension, key.x, key.z)),
+                Box::new(move |key: ChunkKey| {
+                    if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
+                        return Ok(Some(chunk));
+                    }
+                    if key.dimension == Dimension::Overworld
+                        && let Some(generator) = &generator
+                    {
+                        return Ok(Some(generator.chunk(key.x, key.z)));
+                    }
+                    Ok(None)
+                }),
                 Box::new(move |key: ChunkKey, chunk: &Chunk| {
                     writer.write_chunk(key.dimension, key.x, key.z, chunk)
                 }),
@@ -914,5 +950,82 @@ mod tests {
         shutdown_tx.send(Ok(())).unwrap();
         ticks.join().unwrap().unwrap();
         println!("D07: three server ticks ran with the first chunk ready and the second held");
+    }
+
+    #[test]
+    fn a_missing_overworld_chunk_is_generated_the_same_on_every_thread() {
+        let dir = std::env::temp_dir().join(format!("ferrite gen {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let world = WorldReader::open(&dir).unwrap();
+        let stored = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 0,
+            z: 0,
+        };
+        let mut on_disk = empty_chunk(stored);
+        on_disk
+            .level_rest
+            .insert("xPos".into(), fastnbt::Value::Int(0));
+        on_disk
+            .level_rest
+            .insert("zPos".into(), fastnbt::Value::Int(0));
+        on_disk.set_block(0, 255, 0, 49, 0).unwrap();
+        world
+            .write_chunk(Dimension::Overworld, 0, 0, &on_disk)
+            .unwrap();
+
+        let generated = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 3,
+            z: -2,
+        };
+        let nether = ChunkKey {
+            dimension: Dimension::Nether,
+            ..generated
+        };
+        let column = |chunk: &Chunk| {
+            let mut cells = Vec::new();
+            for y in 0..256 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let block = chunk.block(x, y, z).unwrap();
+                        if block.id != 0 {
+                            cells.push((x, y, z, block.id, block.meta));
+                        }
+                    }
+                }
+            }
+            cells
+        };
+        let load = |workers: usize| {
+            let world = WorldReader::open(&dir).unwrap();
+            let mut loader = ChunkLoader::with_generator(world, 8, workers, 42).unwrap();
+            loader.request(stored).unwrap();
+            loader.request(generated).unwrap();
+            loader.request(nether).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while loader.outstanding() != 0 {
+                loader.publish_ready(8);
+                assert!(Instant::now() < deadline, "generator did not finish");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let Some(ChunkState::Ready(stored_chunk)) = loader.state(stored) else {
+                panic!("stored chunk was not read");
+            };
+            assert_eq!(stored_chunk.block(0, 255, 0).unwrap().id, 49);
+            let Some(ChunkState::Ready(made)) = loader.state(generated) else {
+                panic!("missing chunk was not generated");
+            };
+            assert!(!made.ready_for_client());
+            assert!(matches!(loader.state(nether), Some(ChunkState::Missing)));
+            column(made)
+        };
+
+        let one = load(1);
+        let four = load(4);
+        assert_eq!(one, four);
+        assert!(one.iter().any(|&(_, y, _, id, _)| y == 0 && id == 7));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

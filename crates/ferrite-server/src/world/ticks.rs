@@ -192,46 +192,8 @@ impl UpdateLcg {
 /// Random ticks per section and tick (`func_147456_g`'s `i3 < 3`).
 pub const RANDOM_TICKS_PER_SECTION: usize = 3;
 
-/// `java.util.Random`, for the draws vanilla's tick makes from
-/// `World.rand` (vanilla seeds it from the clock; this server from the
-/// world seed, so that a run can be repeated).
-pub struct JavaRandom(i64);
-
-impl JavaRandom {
-    const MULTIPLIER: i64 = 0x5_DEEC_E66D;
-
-    pub fn new(seed: i64) -> Self {
-        Self((seed ^ Self::MULTIPLIER) & ((1 << 48) - 1))
-    }
-
-    fn next(&mut self, bits: u32) -> i32 {
-        self.0 = (self.0.wrapping_mul(Self::MULTIPLIER).wrapping_add(0xB)) & ((1 << 48) - 1);
-        (self.0 >> (48 - bits)) as i32
-    }
-
-    pub fn next_float(&mut self) -> f32 {
-        self.next(24) as f32 / (1 << 24) as f32
-    }
-
-    pub fn next_int(&mut self) -> i32 {
-        self.next(32)
-    }
-
-    pub fn next_int_below(&mut self, bound: i32) -> i32 {
-        assert!(bound > 0);
-        if (bound as u32).is_power_of_two() {
-            return ((i64::from(bound) * i64::from(self.next(31))) >> 31) as i32;
-        }
-        loop {
-            let bits = self.next(31);
-            let value = bits % bound;
-            // Java relies on int overflow here.
-            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
-                return value;
-            }
-        }
-    }
-}
+/// `World.rand` and the world generator's draws (moved to `random`).
+pub use super::random::JavaRandom;
 
 #[cfg(test)]
 mod tests {
@@ -353,18 +315,4 @@ mod tests {
         assert!(lcg.step() < 0);
     }
 
-    #[test]
-    fn java_random_matches_the_jdk() {
-        // new Random(42).nextInt() and new Random(42).nextInt(10), from the JDK.
-        assert_eq!(JavaRandom::new(42).next_int(), -1_170_105_035);
-        assert_eq!(JavaRandom::new(42).next_int_below(10), 0);
-        assert_eq!(JavaRandom::new(42).next_int_below(16), 11);
-        // About half the draws below 2^30 + 1 are rejected through Java's
-        // int overflow; the sum of 1000 draws from new Random(7), by the JDK.
-        let mut random = JavaRandom::new(7);
-        let sum: i64 = (0..1000)
-            .map(|_| i64::from(random.next_int_below((1 << 30) + 1)))
-            .sum();
-        assert_eq!(sum, 534_268_838_476);
-    }
 }

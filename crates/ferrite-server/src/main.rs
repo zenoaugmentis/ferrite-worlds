@@ -206,7 +206,18 @@ fn run(options: Options) -> io::Result<()> {
     let world = WorldReader::open(options.world_dir)?;
     let level = world.level_info();
     let world_path = world.path().to_owned();
-    let mut chunks = ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?;
+    // D12: only the default Overworld. Flat, large biomes and amplified
+    // stay unread where the region has no chunk.
+    let mut chunks = if level.generator_name == "default" {
+        ChunkLoader::with_generator(
+            world,
+            CHUNK_LOAD_CAPACITY,
+            options.io_threads,
+            level.seed,
+        )?
+    } else {
+        ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?
+    };
     if options.metrics.is_some() {
         chunks.collect_stats();
     }
