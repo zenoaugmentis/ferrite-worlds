@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::{PlayReader, Server, handshake, login_start, temp_world_dir};
 use fastnbt::{ByteArray, IntArray, Value};
 use ferrite_protocol::packets::{LOGIN_SUCCESS_ID, NextState};
-use ferrite_protocol::play::PLAYER_POSITION_AND_LOOK_ID;
+use ferrite_protocol::play::{MAP_CHUNK_BULK_ID, PLAYER_POSITION_AND_LOOK_ID};
 use flate2::Compression;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -221,6 +221,24 @@ fn join(server: &Server) -> ((i64, i64), PlayReader) {
     (time.expect("Time Update before the position"), session)
 }
 
+/// Waits until the server has loaded and sent `wanted` in Map Chunk Bulk.
+fn wait_for_chunk(session: &mut PlayReader, wanted: (i32, i32)) {
+    loop {
+        let frame = session.until(MAP_CHUNK_BULK_ID);
+        let payload = &frame.payload;
+        let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let length = i32::from_be_bytes(payload[2..6].try_into().unwrap()) as usize;
+        let found = payload[7 + length..].chunks(12).take(count).any(|meta| {
+            let x = i32::from_be_bytes(meta[0..4].try_into().unwrap());
+            let z = i32::from_be_bytes(meta[4..8].try_into().unwrap());
+            (x, z) == wanted
+        });
+        if found {
+            return;
+        }
+    }
+}
+
 #[test]
 fn clock_and_scheduled_updates_survive_restarts() {
     let dir = temp_world_dir();
@@ -276,9 +294,12 @@ fn clock_and_scheduled_updates_survive_restarts() {
 
     // Run 2: the clock goes on from where it stopped; the updates wait on.
     let server = Server::start_in(dir, &["--view-distance", "2"]);
-    let ((age, day), session) = join(&server);
+    let ((age, day), mut session) = join(&server);
     assert!(age >= time1, "world age {age} after a restart at {time1}");
     assert_eq!(day - age, DAY_TIME - TIME);
+    // A returning player gets the position before the chunks. Wait until
+    // (0, 0) has loaded its TileTicks before leaving and saving them again.
+    wait_for_chunk(&mut session, (0, 0));
     drop(session);
     server.expect_log("Clock left the game");
     std::thread::sleep(Duration::from_millis(500));
