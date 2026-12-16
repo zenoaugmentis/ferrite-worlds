@@ -52,18 +52,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             packs.push((path, source));
             continue;
         }
-        let metadata = source
-            .read("pack.mcmeta")
-            .map_err(|error| format!("{}: pack.mcmeta: {error}", path.display()))?
-            .ok_or_else(|| format!("{}: missing pack.mcmeta", path.display()))?;
-        let metadata: Value = serde_json::from_slice(&metadata)
-            .map_err(|error| format!("{}: pack.mcmeta: {error}", path.display()))?;
-        if metadata
-            .pointer("/pack/pack_format")
-            .and_then(Value::as_u64)
-            != Some(1)
-        {
-            return Err(format!("{}: expected pack_format=1", path.display()).into());
+        let validation = (|| -> Result<(), String> {
+            let bytes = source
+                .read("pack.mcmeta")
+                .map_err(|error| error.to_string())?
+                .ok_or("missing pack.mcmeta")?;
+            let metadata: Value =
+                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+            match metadata
+                .pointer("/pack/pack_format")
+                .and_then(Value::as_u64)
+            {
+                Some(1 | 2) => Ok(()),
+                Some(format) => Err(format!("unsupported pack_format {format}")),
+                None => Err("missing or invalid pack_format".into()),
+            }
+        })();
+        if let Err(error) = validation {
+            eprintln!("{}: skipping pack: {error}", path.display());
+            continue;
         }
         packs.push((path, source));
     }
