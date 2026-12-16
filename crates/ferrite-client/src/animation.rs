@@ -1,8 +1,10 @@
 use serde_json::Value;
 
-pub fn report(metadata: &Value, pixels: &image::RgbaImage) -> Result<(), String> {
+pub type Frame = (u32, u64);
+
+pub fn report(metadata: &Value, pixels: &image::RgbaImage) -> Result<Vec<Frame>, String> {
     let Some(animation) = metadata.get("animation") else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if !animation.is_object() {
         return Err("animation must be an object".into());
@@ -32,20 +34,20 @@ pub fn report(metadata: &Value, pixels: &image::RgbaImage) -> Result<(), String>
                     "frame index {index} out of range for {count} frames"
                 ));
             }
-            frames.push((index, ticks));
+            frames.push((index as u32, ticks));
         }
     }
     if frames.is_empty() {
-        frames.extend((0..count).map(|index| (index, default_ticks)));
+        frames.extend((0..count).map(|index| (index as u32, default_ticks)));
     }
-    for (index, ticks) in frames {
-        let y = index as u32 * width;
+    for &(index, ticks) in &frames {
+        let y = index * width;
         println!(
             "frame={index} ticks={ticks} first={:?}",
             pixels.get_pixel(0, y).0
         );
     }
-    Ok(())
+    Ok(frames)
 }
 
 fn duration(value: Option<&Value>, default: u64) -> Result<u64, String> {

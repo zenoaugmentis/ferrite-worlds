@@ -74,8 +74,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     if let Some(tint_map) = tint_map {
         let tint_map = tint_map.to_str().ok_or("Colormap path must be UTF-8")?;
-        let texture = load_asset(asset, &mut packs)?;
-        let map = load_asset(tint_map, &mut packs)?;
+        let (texture, _) = load_asset(asset, &mut packs)?;
+        let (map, _) = load_asset(tint_map, &mut packs)?;
         let original = texture.get_pixel(0, 0).0;
         let color = map.get_pixel(0, 0).0;
         let channel =
@@ -87,18 +87,55 @@ fn main() -> Result<(), Box<dyn Error>> {
         if paths.iter().any(|path| path.is_empty()) {
             return Err("Atlas asset paths must be nonempty".into());
         }
-        let sprites = paths
-            .iter()
-            .map(|path| load_asset(path, &mut packs))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut sprites = Vec::new();
+        let mut entries = Vec::new();
+        for path in paths {
+            let (pixels, frames) = load_asset(path, &mut packs)?;
+            if frames.is_empty() {
+                entries.push((path, None, sprites.len()));
+                sprites.push(pixels);
+                continue;
+            }
+            let size = pixels.width();
+            let mut slots = std::collections::HashMap::new();
+            for (index, ticks) in frames {
+                let slot = *slots.entry(index).or_insert_with(|| {
+                    let slot = sprites.len();
+                    sprites.push(
+                        image::imageops::crop_imm(&pixels, 0, index * size, size, size).to_image(),
+                    );
+                    slot
+                });
+                entries.push((path, Some((index, ticks)), slot));
+            }
+        }
         let (atlas, regions) = atlas::build_row(&sprites)?;
         let output_dir = game_dir.join("generated");
         std::fs::create_dir_all(&output_dir)?;
         let output = output_dir.join("atlas.png");
         atlas.save(&output)?;
-        for (path, uv) in paths.iter().zip(regions) {
+        let mut index_entries = Vec::with_capacity(entries.len());
+        for (path, frame, slot) in entries {
+            let uv = regions[slot];
+            if let Some((index, ticks)) = frame {
+                index_entries.push(
+                    serde_json::json!({"asset": path, "frame": index, "ticks": ticks, "uv": uv}),
+                );
+                println!("{path} frame={index} ticks={ticks} uv={uv:?}");
+                continue;
+            }
+            index_entries.push(serde_json::json!({"asset": path, "uv": uv}));
             println!("{path} uv={uv:?}");
         }
+        let index = serde_json::json!({
+            "width": atlas.width(),
+            "height": atlas.height(),
+            "entries": index_entries,
+        });
+        std::fs::write(
+            output_dir.join("atlas.json"),
+            serde_json::to_vec_pretty(&index)?,
+        )?;
         println!(
             "Atlas {}x{} -> {}",
             atlas.width(),
@@ -111,10 +148,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+type LoadedAsset = (image::RgbaImage, Vec<animation::Frame>);
+
 fn load_asset(
     asset: &str,
     packs: &mut [(PathBuf, pack::Source)],
-) -> Result<image::RgbaImage, Box<dyn Error>> {
+) -> Result<LoadedAsset, Box<dyn Error>> {
     for (path, source) in packs.iter_mut().rev() {
         let Some(bytes) = source
             .read(asset)
@@ -122,7 +161,7 @@ fn load_asset(
         else {
             continue;
         };
-        let decoded = (|| -> Result<image::RgbaImage, String> {
+        let decoded = (|| -> Result<LoadedAsset, String> {
             let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
                 .map_err(|error| error.to_string())?
                 .into_rgba8();
@@ -131,15 +170,16 @@ fn load_asset(
                 .read(&sidecar)
                 .map_err(|error| format!("{sidecar}: {error}"))?
             else {
-                return Ok(pixels);
+                return Ok((pixels, Vec::new()));
             };
             let metadata: Value =
                 serde_json::from_slice(&metadata).map_err(|error| format!("{sidecar}: {error}"))?;
-            animation::report(&metadata, &pixels).map_err(|error| format!("{sidecar}: {error}"))?;
-            Ok(pixels)
+            let frames = animation::report(&metadata, &pixels)
+                .map_err(|error| format!("{sidecar}: {error}"))?;
+            Ok((pixels, frames))
         })();
-        let (status, pixels) = match decoded {
-            Ok(pixels) => ("decoded", pixels),
+        let (status, (pixels, frames)) = match decoded {
+            Ok(asset) => ("decoded", asset),
             Err(error) => {
                 eprintln!("{}: {asset}: {error}", path.display());
                 let placeholder = image::RgbaImage::from_fn(16, 16, |x, y| {
@@ -149,7 +189,7 @@ fn load_asset(
                         image::Rgba([0, 0, 0, 255])
                     }
                 });
-                ("placeholder", placeholder)
+                ("placeholder", (placeholder, Vec::new()))
             }
         };
         println!(
@@ -160,7 +200,7 @@ fn load_asset(
             pixels.get_pixel(0, 0).0,
             pixels.get_pixel(pixels.width() - 1, 0).0
         );
-        return Ok(pixels);
+        return Ok((pixels, frames));
     }
 
     Err(format!("Asset not found: {asset}").into())
