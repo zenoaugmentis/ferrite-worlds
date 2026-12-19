@@ -812,7 +812,7 @@ mod tests {
         assert_eq!((floor.id, floor.meta), (5, 1));
     }
 
-    fn fingerprint(chunk: &Chunk) -> u64 {
+    fn fingerprint(chunk: &Chunk) -> (u64, fastnbt::Value) {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         chunk.terrain_populated.hash(&mut hash);
@@ -826,7 +826,8 @@ mod tests {
                 }
             }
         }
-        hash.finish()
+        let nbt = fastnbt::from_bytes(&chunk.encode().unwrap()).unwrap();
+        (hash.finish(), nbt)
     }
 
     #[test]
@@ -834,7 +835,7 @@ mod tests {
         use std::sync::{Arc, Mutex, mpsc};
         let coordinates = [(0, 0), (-2, -3), (3, -2), (1, 1)];
         let generator = Arc::new(crate::world::generator::Generator::new(12345));
-        let expected: Vec<u64> = coordinates
+        let expected: Vec<(u64, fastnbt::Value)> = coordinates
             .iter()
             .rev()
             .map(|&(x, z)| fingerprint(&generator.populated_chunk(x, z)))
@@ -866,10 +867,12 @@ mod tests {
                 jobs_tx.send((index, x, z)).unwrap();
             }
             drop(jobs_tx);
-            let mut actual = vec![0; coordinates.len()];
+            let mut actual: Vec<Option<(u64, fastnbt::Value)>> = vec![None; coordinates.len()];
             for (index, hash) in results_rx {
-                actual[index] = hash;
+                actual[index] = Some(hash);
             }
+            let actual: Vec<(u64, fastnbt::Value)> =
+                actual.into_iter().map(Option::unwrap).collect();
             for handle in handles {
                 handle.join().unwrap();
             }
@@ -884,6 +887,7 @@ mod tests {
         let reference = jobs.map(|(x, z)| fingerprint(&isolated_chunk(12345, x, z, true)));
         for workers in [1, 2, 4, 8] {
             let cache = TerrainCache::new(12345);
+            let reference = &reference;
             std::thread::scope(|scope| {
                 for lane in 0..workers {
                     let mut worker = cache.worker();
@@ -933,6 +937,98 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    /// The NBT fingerprint must catch content the block hash misses: a chest's
+    /// inventory, tile entities, height map and light data. Mutating a chest
+    /// item changes the encoded NBT but not the block/meta/biome hash, so the
+    /// structural `Value` comparison is what detects the difference.
+    #[test]
+    fn fingerprint_catches_chest_contents() {
+        let mut chunk = isolated_chunk(12345, 0, 0, true);
+        let before = fingerprint(&chunk);
+        // Mutate only the NBT (a chest inventory), leaving every block,
+        // biome and flag untouched, so the block hash is unchanged while the
+        // structural NBT comparison must detect the difference.
+        let mut level = chunk.level_rest.clone();
+        let mut items = Vec::new();
+        items.push(fastnbt::Value::Compound(
+            [("id".to_string(), fastnbt::Value::Short(1))]
+                .into_iter()
+                .collect(),
+        ));
+        let chest = fastnbt::Value::Compound(
+            [
+                ("id".into(), fastnbt::Value::String("Chest".into())),
+                ("Items".into(), fastnbt::Value::List(items)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        level.insert("TileEntities".into(), fastnbt::Value::List(vec![chest]));
+        chunk.level_rest = level;
+        let after = fingerprint(&chunk);
+        assert_eq!(before.0, after.0, "block hash must not change");
+        assert_ne!(before.1, after.1, "NBT must catch the chest contents");
+    }
+    /// Benchmark comparing independent per-target generation against one
+    /// larger shared population window for adjacent targets. Mirrors
+    /// `generate` (raw_chunk + prepare_window + populate_at) so the two
+    /// strategies are measured on the same work. Runs eight seed/coordinate
+    /// pairs, each with structures off and on.
+    #[test]
+    #[ignore]
+    fn bench_shared_window_vs_independent() {
+        let pairs = [
+            (12345i64, 0, 0),
+            (12345, -46, 59),
+            (12345, -26, 49),
+            (12345, 36, 16),
+            (0, -24, -10),
+            (-42, -58, 66),
+            (1, -182, 94),
+            (42, 182, -104),
+        ];
+        for structures in [false, true] {
+            let mut total_independent = std::time::Duration::ZERO;
+            let mut total_shared = std::time::Duration::ZERO;
+            let mut compared = 0usize;
+            for &(seed, x, z) in &pairs {
+                let targets = [(x, z), (x + 1, z)];
+                let start = std::time::Instant::now();
+                let cache = TerrainCache::new(seed);
+                let mut worker = cache.worker();
+                let expected = targets.map(|(tx, tz)| worker.generate(tx, tz, structures));
+                total_independent += start.elapsed();
+
+                let start = std::time::Instant::now();
+                let mut columns = Columns::with_options(seed, structures, true);
+                for wx in x - 6..=x + 7 {
+                    for wz in z - 6..=z + 6 {
+                        let raw = columns.raw_chunk(wx, wz);
+                        columns.chunks.insert((wx, wz), raw);
+                    }
+                }
+                if structures {
+                    columns.structure_starts.prepare_window(seed, &columns.terrain, x, z, 6);
+                    columns.structure_starts.prepare_window(seed, &columns.terrain, x + 1, z, 6);
+                }
+                for wx in x - 4..=x + 5 {
+                    for wz in z - 4..=z + 4 {
+                        columns.populate_at(wx, wz);
+                    }
+                }
+                total_shared += start.elapsed();
+
+                for (pos, chunk) in targets.iter().zip(&expected) {
+                    assert!(fingerprint(chunk) == fingerprint(&columns.chunks[pos]), "mismatch structures={structures} seed={seed} target={pos:?}");
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, 16);
+            println!(
+                "structures={structures} independent {total_independent:?}, shared {total_shared:?}, compared {compared}"
+            );
         }
     }
 }

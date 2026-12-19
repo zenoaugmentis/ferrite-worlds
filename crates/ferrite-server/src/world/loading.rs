@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-
+use super::generator::populate::{PopulationWorker, TerrainCache};
 use super::{Chunk, Dimension, WorldReader};
 use crate::metrics::Samples;
 
@@ -159,12 +160,28 @@ pub struct ChunkLoader {
     /// Kept only once [`ChunkLoader::collect_stats`] is called (`--metrics`):
     /// a server without it collects nothing.
     stats: Option<LoadStats>,
+    /// One cancellation flag and join handle per CPU worker. The flag is set
+    /// on drop to stop queued generation without waiting on its backlog; the
+    /// handle is joined after the disk queues and CPU senders are dropped.
+    cpu_workers: Vec<(Sender<Request>, Arc<AtomicBool>, thread::JoinHandle<()>)>,
 }
 
 impl ChunkLoader {
     /// A loader with `workers` I/O threads reading and writing `world`.
     pub fn new(world: WorldReader, capacity: usize, workers: usize) -> io::Result<Self> {
-        Self::open(world, capacity, workers, None)
+        let world = Arc::new(world);
+        Self::with_workers(capacity, workers, |_| {
+            let reader = Arc::clone(&world);
+            let writer = Arc::clone(&world);
+            (
+                Box::new(move |key: ChunkKey| {
+                    reader.read_chunk(key.dimension, key.x, key.z)
+                }),
+                Box::new(move |key: ChunkKey, chunk: &Chunk| {
+                    writer.write_chunk(key.dimension, key.x, key.z, chunk)
+                }),
+            )
+        })
     }
 
     /// As [`ChunkLoader::new`], and a missing Overworld chunk is generated
@@ -179,31 +196,16 @@ impl ChunkLoader {
         workers: usize,
         seed: i64,
     ) -> io::Result<Self> {
-        Self::open(world, capacity, workers, Some(seed))
-    }
-
-    fn open(
-        world: WorldReader,
-        capacity: usize,
-        workers: usize,
-        seed: Option<i64>,
-    ) -> io::Result<Self> {
         let structures = world.level_info().map_features;
-        let cache = seed.map(super::generator::populate::TerrainCache::new);
+        let cache = TerrainCache::new(seed);
         let world = Arc::new(world);
-        Self::with_workers(capacity, workers, |_| {
+        Self::with_workers_inner(capacity, workers, |_| {
             let reader = Arc::clone(&world);
             let writer = Arc::clone(&world);
-            let mut generator = cache.as_ref().map(|cache| cache.worker());
             (
                 Box::new(move |key: ChunkKey| {
                     if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
                         return Ok(Some(chunk));
-                    }
-                    if key.dimension == Dimension::Overworld
-                        && let Some(generator) = &mut generator
-                    {
-                        return Ok(Some(generator.generate(key.x, key.z, structures)));
                     }
                     Ok(None)
                 }),
@@ -211,7 +213,12 @@ impl ChunkLoader {
                     writer.write_chunk(key.dimension, key.x, key.z, chunk)
                 }),
             )
-        })
+        }, Some(move |_| {
+            // One generator per CPU worker: the chunk depends only on the
+            // seed and its coordinates, so the worker count and request
+            // order do not change it.
+            cache.worker()
+        }), structures)
     }
 
     #[cfg(test)]
@@ -236,7 +243,22 @@ impl ChunkLoader {
     pub fn with_workers(
         capacity: usize,
         workers: usize,
+        make: impl FnMut(usize) -> (ReadFn, WriteFn),
+    ) -> io::Result<Self> {
+        Self::with_workers_inner(capacity, workers, make, None::<fn(usize) -> PopulationWorker>, false)
+    }
+    /// As [`ChunkLoader::with_workers`], plus a generation factory. When a
+    /// disk read returns `Ok(None)` for an Overworld chunk, the request is
+    /// forwarded to a dedicated CPU worker (one per I/O thread) that owns a
+    /// generator and sends the completion back under the original request id.
+    /// Writes and flushes bypass generation entirely, so a slow generator
+    /// never delays saving or stopping the server.
+    fn with_workers_inner(
+        capacity: usize,
+        workers: usize,
         mut make: impl FnMut(usize) -> (ReadFn, WriteFn),
+        mut make_generator: Option<impl FnMut(usize) -> PopulationWorker>,
+        structures: bool,
     ) -> io::Result<Self> {
         if capacity == 0 {
             return Err(io::Error::new(
@@ -250,13 +272,13 @@ impl ChunkLoader {
                 "chunk loader needs at least one I/O thread",
             ));
         }
-
         // Reads are limited by `outstanding`: every completion still counts
         // against capacity until publish_ready drains it. Writes are not
         // limited; they must never be dropped.
         let (completed, completions) = mpsc::channel();
         let (wrote, written) = mpsc::channel::<WriteResult>();
         let mut jobs = Vec::with_capacity(workers);
+        let mut cpu_workers = Vec::with_capacity(workers);
         for index in 0..workers {
             let (queue_tx, queue) = mpsc::channel::<Job>();
             let (mut read, mut write) = make(index);
@@ -267,6 +289,45 @@ impl ChunkLoader {
             } else {
                 format!("ferrite-chunk-io-{index}")
             };
+            // A dedicated CPU worker owns the generator for this I/O thread.
+            // The disk thread forwards missing Overworld chunks to it and
+            // keeps processing writes and flushes while generation runs.
+            let gen_tx = make_generator
+                .as_mut()
+                .map(|make| {
+                    let (tx, rx) = mpsc::channel::<Request>();
+                    let mut generator = make(index);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_thread = Arc::clone(&cancelled);
+                    let completed = completed.clone();
+                    let name = if workers == 1 {
+                        "ferrite-chunk-gen".to_owned()
+                    } else {
+                        format!("ferrite-chunk-gen-{index}")
+                    };
+                    let handle = thread::Builder::new().name(name).spawn(move || {
+                        for request in rx {
+                            if cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let started = Instant::now();
+                            let result = generator
+                                .generate(request.key.x, request.key.z, structures);
+                            let read_time = started.elapsed();
+                            let completion = Completion {
+                                request,
+                                result: Ok(Some(result)),
+                                read_time,
+                            };
+                            if completed.send(completion).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                    cpu_workers.push((tx.clone(), cancelled_thread, handle));
+                    Ok::<_, io::Error>(tx)
+                })
+                .transpose()?;
             thread::Builder::new().name(name).spawn(move || {
                 for job in queue {
                     match job {
@@ -274,6 +335,16 @@ impl ChunkLoader {
                             let started = Instant::now();
                             let result = read(request.key);
                             let read_time = started.elapsed();
+                            // A missing Overworld chunk is generated on the
+                            // CPU worker; the disk thread does not wait.
+                            if let (Ok(None), Some(gen_tx)) = (&result, &gen_tx) {
+                                if request.key.dimension == Dimension::Overworld {
+                                    if gen_tx.send(request).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                             let completion = Completion {
                                 request,
                                 result,
@@ -294,10 +365,14 @@ impl ChunkLoader {
                         }
                     }
                 }
+                // The disk thread is gone: drop the CPU sender so the CPU
+                // worker's channel closes and it stops generating. The
+                // cancellation flag is set by `Drop` before the senders are
+                // dropped, so a worker mid-generation exits on its next check.
+                drop(gen_tx);
             })?;
             jobs.push(queue_tx);
         }
-
         Ok(Self {
             jobs,
             completions,
@@ -311,6 +386,7 @@ impl ChunkLoader {
             delays: Vec::new(),
             held: Vec::new(),
             stats: None,
+            cpu_workers,
         })
     }
 
@@ -561,7 +637,31 @@ impl ChunkLoader {
         loaded
     }
 }
-
+impl Drop for ChunkLoader {
+    fn drop(&mut self) {
+        // Stop queued generation without waiting on its backlog: set each
+        // CPU worker's cancellation flag, then drain any writes still in
+        // flight so nothing is lost. The disk threads exit when their queue
+        // senders are dropped, and each one drops its CPU sender so the CPU
+        // worker's channel closes.
+        for (_, cancelled, _) in &self.cpu_workers {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        // Drain writes: a write already queued must complete before the
+        // loader is gone, but generation is abandoned.
+        let _ = self.flush();
+        // Drop the disk queues and the CPU senders so every worker's channel
+        // closes, then join the CPU workers. A worker mid-generation checks
+        // the cancellation flag on its next loop iteration and exits; joining
+        // here guarantees no worker outlives the loader.
+        self.jobs.clear();
+        let cpu_workers = std::mem::take(&mut self.cpu_workers);
+        for (sender, _, handle) in cpu_workers {
+            drop(sender);
+            let _ = handle.join();
+        }
+    }
+}
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "chunk I/O thread stopped")
 }
@@ -1120,5 +1220,57 @@ mod tests {
         assert_eq!(one, four);
         assert!(one.iter().any(|&(_, y, _, id, _)| y == 0 && id == 7));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn writes_and_flushes_bypass_generation_backlog() {
+        // A full generation backlog must not delay a write or a flush: the
+        // disk thread forwards missing Overworld chunks to the CPU worker and
+        // keeps processing writes and flushes while generation runs.
+        let cache = TerrainCache::new(12345);
+        let mut loader = ChunkLoader::with_workers_inner(
+            32,
+            1,
+            |_| {
+                (
+                    Box::new(|_: ChunkKey| Ok(None)),
+                    Box::new(|_: ChunkKey, _: &Chunk| Ok(())),
+                )
+            },
+            Some(move |_| cache.worker()),
+            false,
+        )
+        .unwrap();
+        // Queue 32 distinct Overworld chunks; every read returns Ok(None), so
+        // each is forwarded to the CPU worker and the generation backlog fills.
+        for x in 0..32 {
+            let key = ChunkKey {
+                dimension: Dimension::Overworld,
+                x,
+                z: 0,
+            };
+            assert_eq!(loader.request(key).unwrap(), RequestStatus::Queued);
+        }
+        // Enqueue a write and flush it. The write must complete even though
+        // the generation backlog is still pending.
+        let key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 0,
+            z: 0,
+        };
+        loader.write(key, Arc::new(empty_chunk(key))).unwrap();
+        assert!(loader.flush().unwrap().is_empty());
+        // The write was processed: poll_writes cleared it from `unsaved`.
+        assert!(loader.unsaved.is_empty());
+        // The generation backlog is still pending: fewer than 32 completions
+        // have arrived, because generation is slow relative to the write.
+        let mut completed = 0;
+        while let Ok(completion) = loader.completions.try_recv() {
+            let _ = completion;
+            completed += 1;
+        }
+        assert!(completed < 32, "generation backlog was unexpectedly drained");
+        // Dropping the loader must not process the entire backlog: it cancels
+        // generation and joins the CPU worker within a bounded time.
+        drop(loader);
     }
 }

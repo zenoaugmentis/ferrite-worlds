@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{PlayReader, Server, handshake, login_start, temp_world_dir};
 use fastnbt::{ByteArray, Value};
-use ferrite_protocol::PayloadReader;
+use ferrite_protocol::{PayloadReader, encode_frame};
 use ferrite_protocol::packets::{LOGIN_SUCCESS_ID, NextState};
 use ferrite_protocol::play::{
     JOIN_GAME_ID, MAP_CHUNK_BULK_ID, PLAYER_POSITION_AND_LOOK_ID, SPAWN_POSITION_ID,
@@ -390,4 +390,113 @@ fn generated_spawn_reaches_the_client_after_lighting_and_survives_stop() {
     }
     drop(world);
     fs::remove_dir_all(dir).unwrap();
+}
+#[ignore]
+#[test]
+fn empty_world_view_ten() {
+    const VIEW: i32 = 10;
+    let dir = temp_world_dir();
+    // Negative radius writes no stored chunks: the whole view is generated.
+    write_fixture(&dir, -1, false, "default", (0, 0));
+    let mut server = Server::start_in(dir, &["--view-distance", "10", "--io-threads", "4"]);
+    let mut stream = server.connect();
+    // Generation of 441 columns can take minutes; keep the socket open and
+    // answer keep-alives (session.until does) while the server works.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(600)))
+        .unwrap();
+    stream
+        .write_all(&[handshake(5, NextState::Login), login_start("D12Probe")].concat())
+        .unwrap();
+    let mut session = PlayReader::new(stream);
+    assert_eq!(session.next().unwrap().id, LOGIN_SUCCESS_ID);
+    session.until(JOIN_GAME_ID);
+    session.until(SPAWN_POSITION_ID);
+    session.until(PLAYER_POSITION_AND_LOOK_ID);
+    let expected = (2 * VIEW + 1).pow(2) as usize; // 441
+    let mut received = HashSet::new();
+    // Generation of 441 columns can take minutes. Answer keep-alives and
+    // read bulks frame by frame until the view square is complete, bounded
+    // by a wall-clock deadline so a stall fails instead of hanging forever.
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while received.len() < expected {
+        assert!(
+            Instant::now() < deadline,
+            "view square incomplete after 600s: received {} of {expected}",
+            received.len()
+        );
+        let Some(bulk) = session.next_within(Duration::from_secs(1)) else {
+            continue;
+        };
+        if bulk.id == 0x00 && bulk.payload.len() == 4 {
+            session
+                .stream
+                .write_all(&encode_frame(0x00, &bulk.payload))
+                .unwrap();
+            continue;
+        }
+        assert_ne!(bulk.id, 0x40, "server disconnected");
+        if bulk.id != MAP_CHUNK_BULK_ID {
+            continue;
+        }
+        if received.is_empty() {
+            let started = Instant::now();
+            server.command("save-all");
+            server.expect_log("Saved the world");
+            println!(
+                "save-all during generation: {:?}",
+                started.elapsed()
+            );
+        }
+        let mut reader = &bulk.payload[..];
+        let count = i16::from_be_bytes([reader[0], reader[1]]) as usize;
+        let length = i32::from_be_bytes(reader[2..6].try_into().unwrap()) as usize;
+        reader = &reader[7 + length..];
+        assert_eq!(reader.len(), count * 12);
+        for meta in reader.chunks(12) {
+            let x = i32::from_be_bytes(meta[0..4].try_into().unwrap());
+            let z = i32::from_be_bytes(meta[4..8].try_into().unwrap());
+            received.insert((x, z));
+        }
+    }
+    assert_eq!(received.len(), expected);
+    for &(x, z) in &[(VIEW, VIEW), (VIEW, -VIEW), (-VIEW, VIEW), (-VIEW, -VIEW)] {
+        assert!(received.contains(&(x, z)), "missing corner ({x}, {z})");
+    }
+    // Stationary: every received chunk lies within the view square.
+    assert!(received.iter().all(|&(x, z)| x.abs() <= VIEW && z.abs() <= VIEW));
+}
+#[ignore]
+#[test]
+fn stop_during_generation() {
+    let dir = temp_world_dir();
+    // Negative radius writes no stored chunks: the whole view is generated.
+    write_fixture(&dir, -1, false, "default", (0, 0));
+    let mut server = Server::start_in(dir, &["--view-distance", "10", "--io-threads", "1"]);
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(600)))
+        .unwrap();
+    stream
+        .write_all(&[handshake(5, NextState::Login), login_start("D12Probe")].concat())
+        .unwrap();
+    let mut session = PlayReader::new(stream);
+    assert_eq!(session.next().unwrap().id, LOGIN_SUCCESS_ID);
+    session.until(JOIN_GAME_ID);
+    session.until(SPAWN_POSITION_ID);
+    // The player is placed and the view request queued; do not wait for the
+    // whole view square. Give the generation queue a moment to fill, then
+    // measure save-all and stop against the acknowledgment, not the view.
+    session.until(PLAYER_POSITION_AND_LOOK_ID);
+    std::thread::sleep(Duration::from_millis(500));
+    let save_started = Instant::now();
+    server.command("save-all");
+    server.expect_log("Saved the world");
+    let save_elapsed = save_started.elapsed();
+    println!("save-all under generation: {save_elapsed:?}");
+    let stop_started = Instant::now();
+    let (status, _log) = server.stop_with_status();
+    let stop_elapsed = stop_started.elapsed();
+    println!("stop under generation: {stop_elapsed:?}");
+    assert!(status.success(), "server exit status {status}");
 }

@@ -300,6 +300,7 @@ pub struct Game {
     players: HashMap<SessionId, Player>,
     /// How many players' views hold each chunk.
     viewers: HashMap<(i32, i32), u32>,
+    light_halo: HashSet<(i32,i32)>,
     tick: u64,
     metrics: Option<SessionMetrics>,
 }
@@ -478,6 +479,7 @@ impl Game {
             requests,
             players: HashMap::new(),
             viewers: HashMap::new(),
+            light_halo: HashSet::new(),
             tick: 0,
             metrics: options
                 .metrics
@@ -618,6 +620,71 @@ impl Game {
                     let id = chunk.block_id(x, section * 16 + y, z);
                     // A block that ticks randomly reacts here (D14).
                     let _ = blocks::ticks_randomly(id);
+                }
+            }
+        }
+        let visible: HashSet<_> = self
+            .players
+            .values()
+            .flat_map(|p| p.view.iter().copied())
+            .collect();
+        let mut targets: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|&(x, z)| {
+                matches!(
+                    self.loader.state(overworld(x, z)),
+                    Some(ChunkState::Ready(c)) if c.needs_initial_light()
+                )
+            })
+            .collect();
+        targets.sort_unstable();
+
+        // Initial lighting reads a 5x5 neighbourhood around each target, so
+        // every chunk within a 2-chunk halo of a target must be loaded too.
+        // The halo is the 17-block (2-chunk) ring of chunks that are not
+        // themselves visible but are needed as light sources for the targets.
+        let mut halo = HashSet::new();
+        for &(x, z) in &targets {
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    let p = (x + dx, z + dz);
+                    if !visible.contains(&p) {
+                        halo.insert(p);
+                    }
+                }
+            }
+        }
+
+        let old = std::mem::replace(&mut self.light_halo, halo);
+        for &p in self.light_halo.difference(&old) {
+            *self.viewers.entry(p).or_insert(0) += 1;
+        }
+        let released: Vec<_> = old.difference(&self.light_halo).copied().collect();
+        for p in released {
+            self.release(p);
+        }
+        for &(x, z) in &self.light_halo {
+            let k = overworld(x, z);
+            if self.loader.state(k).is_none() {
+                let _ = self.loader.request(k);
+            }
+        }
+
+        let mut remaining = 4;
+        for (x, z) in targets {
+            if (-2..=2).all(|dx| {
+                (-2..=2).all(|dz| {
+                    matches!(
+                        self.loader.state(overworld(x + dx, z + dz)),
+                        Some(ChunkState::Ready(_))
+                    )
+                })
+            }) {
+                self.light.populate(&mut Loaded(&mut self.loader), x, z);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
                 }
             }
         }

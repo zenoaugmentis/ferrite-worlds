@@ -642,6 +642,10 @@ impl Chunk {
         self.terrain_populated && self.light_populated
     }
 
+    pub fn needs_initial_light(&self) -> bool {
+        self.terrain_populated && !self.light_populated
+    }
+
     /// Y index of the highest stored section, as vanilla's getTopFilledSegment
     /// sees it (stored, even if all air). `None` for a chunk without sections.
     pub fn top_section(&self) -> Option<usize> {
