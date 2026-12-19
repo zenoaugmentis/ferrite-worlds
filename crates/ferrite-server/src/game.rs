@@ -508,7 +508,9 @@ impl Game {
         // every 20 ticks, before the world ticks.
         if self.tick.is_multiple_of(20) {
             let frame = self.time_frame();
-            for player in self.players.values() {
+            // Login already sends the clock. A slow spawn chunk must not
+            // let another periodic update overtake the initial position.
+            for player in self.players.values().filter(|p| p.mover.is_some()) {
                 let _ = player.outbox.try_send(Outgoing::Frames(frame.clone()));
             }
         }
@@ -620,7 +622,19 @@ impl Game {
             }
         }
         self.dirty.extend(self.light.modified.drain(..));
-        self.lit.extend(self.light.lit.drain(..));
+        // The first streaming pass may have skipped this column before
+        // its neighbours arrived. Retry on the lighting transition only.
+        for coord in self.light.lit.drain(..) {
+            self.lit.insert(coord);
+            for player in self.players.values_mut() {
+                if player.view.contains(&coord)
+                    && !player.client.may_have(coord)
+                    && !player.pending.contains(&coord)
+                {
+                    player.pending.push(coord);
+                }
+            }
+        }
     }
 
     /// `World.func_147467_a`: in a dark, empty cell of the chunk near a
@@ -708,6 +722,9 @@ impl Game {
         let Some(chunk) = self.loader.chunk_mut(key) else {
             return;
         };
+        if chunk.take_initial_save() {
+            self.dirty.insert((key.x, key.z));
+        }
         for tick in chunk.take_tile_ticks() {
             self.scheduled.schedule(
                 (tick.x, tick.y, tick.z),
@@ -2074,6 +2091,7 @@ mod tests {
             spawn: (8, 4, 8),
             game_type: 2, // no random offset
             generator_name: "flat".into(),
+            map_features: false,
             hardcore: false,
             time: 0,
             day_time: 0,

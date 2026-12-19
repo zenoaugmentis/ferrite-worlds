@@ -2,11 +2,8 @@
 //!
 //! A failed room returns after the two size draws, so later ores keep their
 //! random. A room that is placed always draws the chest attempts and the
-//! spawner id. Vanilla creates a chest tile entity, so the enchanted-book
-//! roll and the eight loot picks run; Ferrite has no tile entities yet and
-//! still consumes that random. The spawner id is `nextInt(4)` for the same
-//! reason: the tile entity exists on a real chunk, and skipping the draw
-//! moves every ore in the chunk.
+//! spawner id. Chest loot draws preserve the random stream for the mob
+//! selection and later ore veins. Later picks overwrite earlier stacks in the same slot.
 
 use super::lakes::{is_air, is_solid, Columns};
 use crate::world::random::JavaRandom;
@@ -14,7 +11,6 @@ use crate::world::random::JavaRandom;
 const COBBLE: u16 = 4;
 const MOSSY: u16 = 48;
 const CHEST: u16 = 54;
-const SPAWNER: u16 = 52;
 
 /// One dungeon attempt. False when the shell is not solid or the opening
 /// count is outside 1..=5.
@@ -98,21 +94,47 @@ pub fn dungeon(columns: &mut Columns, random: &mut JavaRandom, x: i32, y: i32, z
                 continue;
             }
             columns.set(cx, y, cz, CHEST, 0);
+            let facing = chest_facing(columns, cx, y, cz);
+            columns.set(cx, y, cz, CHEST, facing);
             // The book is rolled before the tile entity is fetched, and the
             // eight picks run because that entity exists on a vanilla chunk.
-            enchant_book(random);
-            fill_chest(random);
+            let book = enchant_book(random);
+            let items = fill_chest(random, &book);
+            columns.store_tile(cx, y, cz, "Chest", [("Items", fastnbt::Value::List(items))]);
             break;
         }
     }
-    columns.set(x, y, z, SPAWNER, 0);
-    let _mob = random.next_int_below(4);
+    let mob = ["Skeleton", "Zombie", "Zombie", "Spider"][random.next_int_below(4) as usize];
+    columns.spawner(x, y, z, mob);
     true
 }
 
+/// `BlockChest.onBlockAdded` for the single chest made by a dungeon.
+pub(super) fn chest_facing(columns: &mut Columns, x: i32, y: i32, z: i32) -> u8 {
+    let north = opaque(columns.block(x, y, z - 1).0);
+    let south = opaque(columns.block(x, y, z + 1).0);
+    let west = opaque(columns.block(x - 1, y, z).0);
+    let east = opaque(columns.block(x + 1, y, z).0);
+    if west && !east {
+        5
+    } else if east && !west {
+        4
+    } else if north && !south {
+        3
+    } else if south && !north {
+        2
+    } else {
+        3
+    }
+}
+
+fn opaque(id: u16) -> bool {
+    crate::world::blocks::info(id).is_some_and(|info| info.opaque_cube)
+}
+
 /// `ItemEnchantedBook` via `EnchantmentHelper.addRandomEnchantment` on a book
-/// (enchantability 1). Only the draws matter.
-fn enchant_book(random: &mut JavaRandom) {
+/// (enchantability 1). Return the power and selected enchantment IDs.
+pub(super) fn enchant_book(random: &mut JavaRandom) -> (i32, Vec<i32>) {
     let enchantability = 1;
     let halved = enchantability / 2;
     let enchantability = 1
@@ -126,7 +148,7 @@ fn enchant_book(random: &mut JavaRandom) {
     }
     let mut map = EnchantMap::possible(level);
     let Some(first) = map.pick(random) else {
-        return;
+        return (level, Vec::new());
     };
     let mut chosen = vec![first];
     let mut power = level;
@@ -140,43 +162,98 @@ fn enchant_book(random: &mut JavaRandom) {
         }
         power /= 2;
     }
+    (level, chosen)
 }
 
-/// Eight `WeightedRandomChestContent` picks into a 27-slot chest.
-fn fill_chest(random: &mut JavaRandom) {
-    // (min, max, weight), then the enchanted book at weight 1.
-    const LOOT: [(i32, i32, i32); 16] = [
-        (1, 1, 10),
-        (1, 4, 10),
-        (1, 1, 10),
-        (1, 4, 10),
-        (1, 4, 10),
-        (1, 4, 10),
-        (1, 1, 10),
-        (1, 1, 1),
-        (1, 4, 10),
-        (1, 1, 10),
-        (1, 1, 10),
-        (1, 1, 10),
-        (1, 1, 2),
-        (1, 1, 5),
-        (1, 1, 1),
-        (1, 1, 1),
+/// Picks with replacement. Each item in this table fits a single stack.
+fn fill_chest(random: &mut JavaRandom, book: &(i32, Vec<i32>)) -> Vec<fastnbt::Value> {
+    // item ID, damage, minimum count, maximum count, weight
+    const LOOT: [LootEntry; 16] = [
+        (329, 0, 1, 1, 10),
+        (265, 0, 1, 4, 10),
+        (297, 0, 1, 1, 10),
+        (296, 0, 1, 4, 10),
+        (289, 0, 1, 4, 10),
+        (287, 0, 1, 4, 10),
+        (325, 0, 1, 1, 10),
+        (322, 0, 1, 1, 1),
+        (331, 0, 1, 4, 10),
+        (2256, 0, 1, 1, 10),
+        (2257, 0, 1, 1, 10),
+        (421, 0, 1, 1, 10),
+        (418, 0, 1, 1, 2),
+        (417, 0, 1, 1, 5),
+        (419, 0, 1, 1, 1),
+        (403, 0, 1, 1, 1),
     ];
-    let total: i32 = LOOT.iter().map(|entry| entry.2).sum();
-    for _ in 0..8 {
+    roll_inventory(random, book, 8, &LOOT)
+}
+
+// Item ID, damage, minimum count, maximum count and weight.
+pub(super) type LootEntry = (i16, i16, i32, i32, i32);
+
+pub(super) fn roll_inventory(
+    random: &mut JavaRandom,
+    book: &(i32, Vec<i32>),
+    picks: i32,
+    loot: &[LootEntry],
+) -> Vec<fastnbt::Value> {
+    use fastnbt::Value;
+    let total = loot.iter().map(|entry| entry.4).sum();
+    let mut slots = std::collections::BTreeMap::new();
+    for _ in 0..picks {
         let mut roll = random.next_int_below(total);
-        let mut span = 1;
-        for entry in LOOT {
-            roll -= entry.2;
-            if roll < 0 {
-                span = entry.1 - entry.0 + 1;
-                break;
+        let &(id, damage, min, max, _) = loot
+            .iter()
+            .find(|entry| {
+                roll -= entry.4;
+                roll < 0
+            })
+            .expect("positive loot weights");
+        let count = min + random.next_int_below(max - min + 1);
+        if id == 403 {
+            for _ in 0..count {
+                let slot = random.next_int_below(27);
+                slots.insert(slot, (id, damage, 1));
             }
+        } else {
+            let slot = random.next_int_below(27);
+            slots.insert(slot, (id, damage, count));
         }
-        let _count = 1 + random.next_int_below(span);
-        let _slot = random.next_int_below(27);
     }
+    slots
+        .into_iter()
+        .map(|(slot, (id, damage, count))| {
+            let mut item = std::collections::HashMap::from([
+                ("Slot".into(), Value::Byte(slot as i8)),
+                ("id".into(), Value::Short(id)),
+                ("Damage".into(), Value::Short(damage)),
+                ("Count".into(), Value::Byte(count as i8)),
+            ]);
+            if id == 403 {
+                let stored = book
+                    .1
+                    .iter()
+                    .map(|&key| {
+                        let enchant = enchants().iter().find(|e| e.id == key).unwrap();
+                        let level = enchant_level(enchant, book.0).unwrap();
+                        Value::Compound(std::collections::HashMap::from([
+                            ("id".into(), Value::Short(key as i16)),
+                            ("lvl".into(), Value::Short(level)),
+                        ]))
+                    })
+                    .collect();
+                item.insert(
+                    "tag".into(),
+                    Value::Compound(std::collections::HashMap::from([(
+                        "StoredEnchantments".into(),
+                        Value::List(stored),
+                    )])),
+                );
+            }
+            Value::Compound(item)
+        })
+        .collect()
 }
 
 /// Java 8 `HashMap<Integer, EnchantmentData>` iteration, chaining only.
@@ -235,15 +312,10 @@ fn enchants() -> &'static [Enchant] {
 
 /// Levels are tried from 1 upward. The first level that does not fit stops
 /// the enchantment, even when a higher level would have fit.
-fn fits(enchant: &Enchant, power: i32) -> bool {
-    let mut matched = false;
-    for level in 0..enchant.max_level as usize {
-        if power < enchant.min[level] || power > enchant.max[level] {
-            break;
-        }
-        matched = true;
-    }
-    matched
+fn enchant_level(enchant: &Enchant, power: i32) -> Option<i16> {
+    (0..enchant.max_level as usize).rev()
+        .find(|&i| (enchant.min[i]..=enchant.max[i]).contains(&power))
+        .map(|i| (i+1) as i16)
 }
 
 /// `chosen.canApplyTogether(candidate)` is false. The same enchantment rejects
@@ -289,7 +361,7 @@ impl EnchantMap {
             size: 0,
         };
         for enchant in enchants() {
-            if fits(enchant, power) {
+            if enchant_level(enchant, power).is_some() {
                 map.insert(enchant.id);
             }
         }

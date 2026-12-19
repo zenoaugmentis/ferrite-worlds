@@ -118,6 +118,10 @@ impl WorldReader {
             day_time: long("DayTime"),
             daylight_cycle,
             seed: long("RandomSeed"),
+            map_features: !matches!(
+                data.and_then(|data| data.get("MapFeatures")),
+                Some(Value::Byte(0))
+            ),
             game_type: int("GameType", 0),
             generator_name: match data.and_then(|data| data.get("generatorName")) {
                 Some(Value::String(name)) => name.clone(),
@@ -140,6 +144,8 @@ pub struct LevelInfo {
     pub game_type: i32,
     /// The level type Join Game reports: `default`, `flat`, `largeBiomes`, …
     pub generator_name: String,
+    /// MapFeatures defaults to true for worlds predating the tag.
+    pub map_features: bool,
     pub hardcore: bool,
     /// World age in ticks (`Time`), D13.
     pub time: i64,
@@ -286,6 +292,9 @@ pub struct Chunk {
     /// The chunk's file has a `TileTicks` list (vanilla writes none when
     /// there are no updates).
     stored_tile_ticks: bool,
+    /// Set only on fresh terrain. The game consumes this once on publication
+    /// so save-all includes generated chunks even before the first block edit.
+    needs_initial_save: bool,
     /// Every other tag of `Level` (entities, tile entities, HeightMap,
     /// tags of mods…) and of the root, written back unchanged (D10).
     level_rest: Compound,
@@ -304,6 +313,11 @@ pub struct NetworkColumn {
 }
 
 impl Chunk {
+    /// Transfer responsibility for the first save to the world's dirty set.
+    pub fn take_initial_save(&mut self) -> bool {
+        std::mem::take(&mut self.needs_initial_save)
+    }
+
     fn decode(bytes: &[u8], dimension: Dimension, x: i32, z: i32) -> io::Result<Self> {
         let mut root = decode_root(bytes)?;
         let Some(Value::Compound(mut level)) = root.remove("Level") else {
@@ -358,6 +372,7 @@ impl Chunk {
             light: light::ChunkLight::new(stored_heights.unwrap_or([0; 256])),
             tile_ticks,
             stored_tile_ticks,
+            needs_initial_save: false,
             level_rest: level,
             root_rest: root,
         };
@@ -392,7 +407,6 @@ impl Chunk {
         level.insert("xPos".into(), Value::Int(x));
         level.insert("zPos".into(), Value::Int(z));
         level.insert("LastUpdate".into(), Value::Long(0));
-        level.insert("TerrainPopulated".into(), Value::Byte(0));
         level.insert("InhabitedTime".into(), Value::Long(0));
         level.insert("Entities".into(), Value::List(Vec::new()));
         level.insert("TileEntities".into(), Value::List(Vec::new()));
@@ -405,6 +419,7 @@ impl Chunk {
             light: light::ChunkLight::new([0; 256]),
             tile_ticks: Vec::new(),
             stored_tile_ticks: false,
+            needs_initial_save: true,
             level_rest: level,
             root_rest: Compound::new(),
         };
@@ -444,6 +459,10 @@ impl Chunk {
         level.insert(
             "HeightMap".into(),
             Value::IntArray(fastnbt::IntArray::new(self.light.heights.to_vec())),
+        );
+        level.insert(
+            "TerrainPopulated".into(),
+            Value::Byte(i8::from(self.terrain_populated)),
         );
         level.insert(
             "LightPopulated".into(),

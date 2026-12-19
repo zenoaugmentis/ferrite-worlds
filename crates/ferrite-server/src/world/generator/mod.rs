@@ -11,20 +11,25 @@ pub mod dungeons;
 pub mod lakes;
 pub mod layers;
 pub mod noise;
+#[cfg(test)]
+mod oracle;
 pub mod ores;
 pub mod populate;
+pub mod structures;
 pub mod terrain;
 
 use super::{Chunk, Dimension};
 
 /// The Overworld generator of one world seed.
 pub struct Generator {
+    seed: i64,
     terrain: terrain::Terrain,
 }
 
 impl Generator {
     pub fn new(seed: i64) -> Self {
         Self {
+            seed,
             terrain: terrain::Terrain::new(seed),
         }
     }
@@ -37,6 +42,12 @@ impl Generator {
     pub fn chunk(&self, x: i32, z: i32) -> Chunk {
         let raw = self.terrain.provide(x, z);
         Chunk::generated(Dimension::Overworld, x, z, &raw.blocks, &raw.meta, raw.biomes)
+    }
+
+    /// A populated chunk computed in scratch storage, without changing its
+    /// neighbours. D13 lights it after the world installs it.
+    pub fn populated_chunk(&self, x: i32, z: i32) -> Chunk {
+        populate::isolated_chunk(self.seed, x, z, false)
     }
 }
 
@@ -56,6 +67,8 @@ mod tests {
         let data = std::fs::read(path).unwrap();
         let terrain = terrain::Terrain::new(seed);
         let record = 1 + 8 + 256 + 131_072 + 65_536;
+        assert!(!data.is_empty(), "vanilla dump contains no chunks");
+        assert_eq!(data.len() % record, 0, "truncated vanilla dump");
         let (mut chunks, mut bad_chunks) = (0, 0);
         for chunk in data.chunks(record) {
             let cx = i32::from_be_bytes(chunk[1..5].try_into().unwrap());
@@ -109,20 +122,17 @@ mod tests {
         let path = std::env::var("FERRITE_ORACLE").expect("FERRITE_ORACLE");
         let seed: i64 = std::env::var("FERRITE_GEN_SEED").expect("FERRITE_GEN_SEED").parse().unwrap();
         let data = std::fs::read(path).unwrap();
+        let dump = oracle::parse(&data, seed).unwrap();
+        assert_eq!(dump.mode, oracle::Mode::Raw);
         let terrain = terrain::Terrain::new(seed);
-        let mut rest = data.as_slice();
-        let (mut chunks, mut bad_chunks) = (0, 0);
-        while !rest.is_empty() {
-            let cx = i32::from_be_bytes(rest[0..4].try_into().unwrap());
-            let cz = i32::from_be_bytes(rest[4..8].try_into().unwrap());
-            rest = &rest[9..];
-            let raw = terrain.provide(cx, cz);
-            chunks += 1;
+        let mut bad_chunks = 0;
+        for record in &dump.records {
+            let raw = terrain.provide(record.cx, record.cz);
             let mut problems = Vec::new();
             let (mut block_diff, mut meta_diff, mut first) = (0, 0, None);
-            for index in 0..65536 {
-                let id = u16::from_be_bytes([rest[index * 3], rest[index * 3 + 1]]);
-                let meta = rest[index * 3 + 2];
+            for index in 0..oracle::CELLS {
+                let id = record.id(index);
+                let meta = record.meta(index);
                 if raw.blocks[index] != id {
                     block_diff += 1;
                     if first.is_none() {
@@ -131,13 +141,11 @@ mod tests {
                         let y = index % 256;
                         first = Some((x, y, z, id, raw.blocks[index]));
                     }
-                } else if id != 0 && raw.meta[index] != meta {
+                } else if raw.meta[index] != meta {
                     meta_diff += 1;
                 }
             }
-            rest = &rest[65536 * 3..];
-            let biome_diff = (0..256).filter(|&i| raw.biomes[i] != rest[i]).count();
-            rest = &rest[256..];
+            let biome_diff = (0..256).filter(|&i| raw.biomes[i] != record.biomes[i]).count();
             if biome_diff > 0 {
                 problems.push(format!("{biome_diff} biomes"));
             }
@@ -152,11 +160,11 @@ mod tests {
             if !problems.is_empty() {
                 bad_chunks += 1;
                 if bad_chunks <= 8 {
-                    println!("chunk ({cx}, {cz}): {}", problems.join(", "));
+                    println!("chunk ({},{}): {}", record.cx, record.cz, problems.join(", "));
                 }
             }
         }
-        println!("seed {seed}: {chunks} chunks, {bad_chunks} differ");
+        println!("seed {}: {} chunks, {bad_chunks} differ", dump.seed, dump.records.len());
         assert_eq!(bad_chunks, 0);
     }
 

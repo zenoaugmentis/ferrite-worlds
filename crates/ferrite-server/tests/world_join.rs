@@ -124,6 +124,10 @@ fn write_world(dir: &Path) {
 
 /// Writes level.dat and Anvil regions for chunks -radius..=radius.
 fn write_world_with(dir: &Path, radius: i32, noisy: bool) {
+    write_fixture(dir, radius, noisy, "flat", MISSING);
+}
+
+fn write_fixture(dir: &Path, radius: i32, noisy: bool, generator: &str, missing: (i32, i32)) {
     let level = fastnbt::to_bytes(&HashMap::from([(
         "Data",
         Value::Compound(HashMap::from([
@@ -133,7 +137,7 @@ fn write_world_with(dir: &Path, radius: i32, noisy: bool) {
             ("SpawnZ".into(), Value::Int(0)),
             // Adventure: vanilla adds no random offset, so the test is exact.
             ("GameType".into(), Value::Int(2)),
-            ("generatorName".into(), Value::String("flat".into())),
+            ("generatorName".into(), Value::String(generator.into())),
             ("hardcore".into(), Value::Byte(0)),
         ])),
     )]))
@@ -148,7 +152,7 @@ fn write_world_with(dir: &Path, radius: i32, noisy: bool) {
     let mut regions = Regions::new();
     for x in -radius..=radius {
         for z in -radius..=radius {
-            if (x, z) == MISSING {
+            if (x, z) == missing {
                 continue;
             }
             let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -188,6 +192,15 @@ struct Joined {
 }
 
 fn join(server: &Server, name: &str, expected_columns: usize) -> Joined {
+    read_view(server, name, expected_columns, None)
+}
+
+fn read_view(
+    server: &Server,
+    name: &str,
+    expected_columns: usize,
+    generated: Option<(i32, i32)>,
+) -> Joined {
     let mut stream = server.connect();
     stream
         .write_all(&[handshake(5, NextState::Login), login_start(name)].concat())
@@ -217,8 +230,13 @@ fn join(server: &Server, name: &str, expected_columns: usize) -> Joined {
             let z = i32::from_be_bytes(meta[4..8].try_into().unwrap());
             let primary = u16::from_be_bytes([meta[8], meta[9]]);
             let add = u16::from_be_bytes([meta[10], meta[11]]);
-            assert_eq!((primary, add), (1, 0), "one section, no Add");
-            let size = 4096 + 3 * 2048 + 256;
+            if Some((x, z)) == generated {
+                assert!(primary.count_ones() > 1);
+                assert_eq!(add, 0);
+            } else {
+                assert_eq!((primary, add), (1, 0), "one section, no Add");
+            }
+            let size = primary.count_ones() as usize * (4096 + 3 * 2048) + 256;
             columns.insert((x, z), inflated[offset..offset + size].to_vec());
             coords.push((x, z));
             offset += size;
@@ -287,9 +305,11 @@ fn client_gets_level_settings_spawn_and_view_square() {
     assert!(line.contains("49 from cache, 0 from disk"), "{line}");
 
     // D09: once nobody views them, chunks leave memory and are read again.
+    // expect_log consumes unrelated lines. Await each disconnect before
+    // closing the next socket so the two reader tasks cannot race.
     drop(joined.session);
-    drop(again.session);
     server.expect_log("Alex left the game");
+    drop(again.session);
     server.expect_log("Steve left the game");
     let _ = join(&server, "Bob", expected.len());
     let line = server.expect_log("Sent 47 chunks to Bob");
@@ -334,4 +354,40 @@ fn duplicate_login_kicks_a_session_that_stopped_reading() {
             Err(error) => panic!("stalled session still open: {error}"),
         }
     }
+}
+
+#[test]
+fn generated_spawn_reaches_the_client_after_lighting_and_survives_stop() {
+    use ferrite_server::world::{Dimension, WorldReader};
+
+    let dir = temp_world_dir();
+    write_fixture(&dir, 4, false, "default", (0, 0));
+    let server = Server::start_in(dir, &["--view-distance", "3", "--io-threads", "2"]);
+    // The spawn column is generated before the view is requested, so
+    // lighting must wait for the surrounding stored columns to arrive.
+    let joined = read_view(&server, "D12Probe", 48, Some((0, 0)));
+    let packet = &joined.columns[&(0, 0)];
+    assert_eq!(
+        packet[0], 7,
+        "bedrock at the bottom of the generated column"
+    );
+    assert!(!joined.columns.contains_key(&NOT_POPULATED));
+    let (_, dir) = server.stop_keeping_world();
+    let world = WorldReader::open(&dir).unwrap();
+    let saved = world
+        .read_chunk(Dimension::Overworld, 0, 0)
+        .unwrap()
+        .unwrap();
+    assert!(saved.ready_for_client());
+    assert_eq!(&packet[packet.len() - 256..], &saved.biomes());
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let index = (y * 256 + z * 16 + x) as usize;
+                assert_eq!(u16::from(packet[index]), saved.block(x, y, z).unwrap().id);
+            }
+        }
+    }
+    drop(world);
+    fs::remove_dir_all(dir).unwrap();
 }

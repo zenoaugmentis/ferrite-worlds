@@ -171,9 +171,8 @@ impl ChunkLoader {
     /// from `seed` (vanilla's `default` world type, D12). Each I/O thread
     /// builds its own generator: the chunk depends only on the seed and its
     /// coordinates, so the thread count and the request order do not change
-    /// it. The chunk is not populated and not lit, and it is not written:
-    /// a client still does not receive it, and the region file stays as it
-    /// was until population exists.
+    /// it. The generated chunk has decoration but still needs D13 lighting.
+    /// Existing chunks always take precedence over generated terrain.
     pub fn with_generator(
         world: WorldReader,
         capacity: usize,
@@ -189,20 +188,22 @@ impl ChunkLoader {
         workers: usize,
         seed: Option<i64>,
     ) -> io::Result<Self> {
+        let structures = world.level_info().map_features;
+        let cache = seed.map(super::generator::populate::TerrainCache::new);
         let world = Arc::new(world);
         Self::with_workers(capacity, workers, |_| {
             let reader = Arc::clone(&world);
             let writer = Arc::clone(&world);
-            let generator = seed.map(super::generator::Generator::new);
+            let mut generator = cache.as_ref().map(|cache| cache.worker());
             (
                 Box::new(move |key: ChunkKey| {
                     if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
                         return Ok(Some(chunk));
                     }
                     if key.dimension == Dimension::Overworld
-                        && let Some(generator) = &generator
+                        && let Some(generator) = &mut generator
                     {
-                        return Ok(Some(generator.chunk(key.x, key.z)));
+                        return Ok(Some(generator.generate(key.x, key.z, structures)));
                     }
                     Ok(None)
                 }),
@@ -593,6 +594,7 @@ mod tests {
             light: crate::world::light::ChunkLight::new([0; 256]),
             tile_ticks: Vec::new(),
             stored_tile_ticks: false,
+            needs_initial_save: false,
             level_rest: Default::default(),
             root_rest: Default::default(),
         }
@@ -953,6 +955,95 @@ mod tests {
     }
 
     #[test]
+    fn map_features_control_generation_and_saved_chunks_take_precedence() {
+        use crate::world::{generator::Generator, light::Light};
+        use fastnbt::Value;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-map-features-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(WorldReader::open(&dir).unwrap().level_info().map_features);
+        let key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: -26,
+            z: 49,
+        };
+        let load = |enabled: bool| {
+            let data = Value::Compound(HashMap::from([
+                ("version".into(), Value::Int(19133)),
+                ("RandomSeed".into(), Value::Long(12345)),
+                ("MapFeatures".into(), Value::Byte(i8::from(enabled))),
+            ]));
+            let file = std::fs::File::create(dir.join("level.dat")).unwrap();
+            let mut gzip = GzEncoder::new(file, Compression::default());
+            gzip.write_all(&fastnbt::to_bytes(&HashMap::from([("Data", data)])).unwrap())
+                .unwrap();
+            gzip.finish().unwrap();
+            let world = WorldReader::open(&dir).unwrap();
+            let level = world.level_info();
+            assert_eq!(level.map_features, enabled);
+            let mut loader = ChunkLoader::with_generator(world, 8, 2, level.seed).unwrap();
+            loader.request(key).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while loader.outstanding() > 0 {
+                loader.publish_ready(8);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let Some(ChunkState::Ready(chunk)) = loader.state(key) else {
+                panic!("missing test chunk");
+            };
+            (**chunk).clone()
+        };
+        let plain = load(false);
+        assert_ne!(plain.block(1, 66, 1).unwrap().id, 85);
+        let hut = load(true);
+        assert_eq!(hut.block(1, 66, 1).unwrap().id, 85);
+        assert!(hut.needs_initial_save);
+        assert!(hut.terrain_populated && !hut.ready_for_client());
+
+        let mut chunks = HashMap::from([((key.x, key.z), hut)]);
+        let mut light = Light::new(true);
+        light.tick_chunk(&mut chunks, key.x, key.z);
+        assert!(!chunks[&(key.x, key.z)].ready_for_client());
+        let generator = Generator::new(12345);
+        for x in key.x - 2..=key.x + 2 {
+            for z in key.z - 2..=key.z + 2 {
+                chunks
+                    .entry((x, z))
+                    .or_insert_with(|| generator.chunk(x, z));
+            }
+        }
+        light.tick_chunk(&mut chunks, key.x, key.z);
+        let lit = &chunks[&(key.x, key.z)];
+        assert!(lit.ready_for_client());
+        WorldReader::open(&dir)
+            .unwrap()
+            .write_chunk(key.dimension, key.x, key.z, lit)
+            .unwrap();
+        let restored = load(false);
+        assert!(!restored.needs_initial_save);
+        assert!(restored.ready_for_client());
+        assert_eq!(restored.biomes(), lit.biomes());
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    assert_eq!(restored.block(x, y, z), lit.block(x, y, z));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_missing_overworld_chunk_is_generated_the_same_on_every_thread() {
         let dir = std::env::temp_dir().join(format!("ferrite gen {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1017,6 +1108,8 @@ mod tests {
             let Some(ChunkState::Ready(made)) = loader.state(generated) else {
                 panic!("missing chunk was not generated");
             };
+            assert!(made.terrain_populated);
+            assert!(!made.light_populated);
             assert!(!made.ready_for_client());
             assert!(matches!(loader.state(nether), Some(ChunkState::Missing)));
             column(made)

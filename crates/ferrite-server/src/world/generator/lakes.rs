@@ -40,26 +40,38 @@ pub struct Columns {
     pub light: Light,
     pub(super) terrain: terrain::Terrain,
     pub(super) seed: i64,
-    /// `mapFeatures`. Structure pieces are not placed yet, so population
-    /// refuses this path: an intersecting piece would consume the random.
     pub(super) structures: bool,
+    pub(super) structure_starts: super::structures::Structures,
+    pub(super) oak_height: [i32; 256],
+    raw_only: bool,
 }
 
 impl Columns {
     /// Structures off, matching a server with `generate-structures=false`.
     pub fn open(seed: i64) -> Self {
+        Self::with_options(seed, false, false)
+    }
+
+    pub(super) fn with_options(seed: i64, structures: bool, raw_only: bool) -> Self {
         Self {
             chunks: std::collections::HashMap::new(),
             light: Light::new(Dimension::Overworld.has_sky()),
             terrain: terrain::Terrain::new(seed),
             seed,
-            structures: false,
+            structures,
+            structure_starts: super::structures::Structures::default(),
+            oak_height: [0; 256],
+            raw_only,
         }
     }
 
     fn ensure(&mut self, cx: i32, cz: i32) {
         if !self.chunks.contains_key(&(cx, cz)) {
-            self.load_chunk(cx, cz);
+            if self.raw_only {
+                self.generate(cx, cz);
+            } else {
+                self.load_chunk(cx, cz);
+            }
         }
     }
 
@@ -67,12 +79,18 @@ impl Columns {
         if !(0..256).contains(&y) {
             return (0, 0);
         }
-        self.ensure(x >> 4, z >> 4);
-        self.chunks
-            .get(&(x >> 4, z >> 4))
-            .and_then(|chunk| chunk.block(x & 15, y, z & 15))
-            .map(|sample| (sample.id, sample.meta))
-            .unwrap_or((0, 0))
+        let key = (x >> 4, z >> 4);
+        let chunk = match self.chunks.get(&key) {
+            Some(chunk) => chunk,
+            None => {
+                self.ensure(key.0, key.1);
+                let Some(chunk) = self.chunks.get(&key) else {
+                    return (0, 0);
+                };
+                chunk
+            }
+        };
+        chunk.block(x & 15, y, z & 15).map(|sample| (sample.id, sample.meta)).unwrap_or((0, 0))
     }
 
     pub fn set(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) {
@@ -80,25 +98,29 @@ impl Columns {
             return;
         }
         self.ensure(x >> 4, z >> 4);
-        let old = self.block(x, y, z).0;
+        let (old, old_meta) = self.block(x, y, z);
         self.light.set_block(&mut self.chunks, (x, y, z), id, meta);
-        // `Chunk.setBlock` calls the old block's neighbor method after the
-        // id changes. Leaves mark every leaf in the surrounding cube so the
-        // trunk, which overwrites the canopy, sets the decay bit.
-        if old == LEAVES || old == LEAVES2 {
-            self.mark_leaf_decay(x, y, z);
+        // Chunk.setBlock calls breakBlock even when only the leaf metadata
+        // changes. The replacement receives its final metadata afterwards.
+        if (old, old_meta) != (id, meta) {
+            match old {
+                LEAVES | LEAVES2 => self.mark_leaf_decay(x, y, z, 1),
+                17 | 162 => self.mark_leaf_decay(x, y, z, 4),
+                _ => {}
+            }
         }
     }
 
-    /// `BlockLeaves.onNeighborBlockChange` at the cell that was just replaced.
-    /// The whole cube is skipped unless every chunk under `±2` is loaded.
-    fn mark_leaf_decay(&mut self, x: i32, y: i32, z: i32) {
-        let (y0, y1) = (y - 2, y + 2);
+    /// A removed log reaches four blocks, a replaced leaf one. The
+    /// reference requires an extra block of loaded space around the cube.
+    fn mark_leaf_decay(&mut self, x: i32, y: i32, z: i32, radius: i32) {
+        let reach = radius + 1;
+        let (y0, y1) = (y - reach, y + reach);
         if y1 < 0 || y0 >= 256 {
             return;
         }
-        let (x0, x1) = ((x - 2) >> 4, (x + 2) >> 4);
-        let (z0, z1) = ((z - 2) >> 4, (z + 2) >> 4);
+        let (x0, x1) = ((x - reach) >> 4, (x + reach) >> 4);
+        let (z0, z1) = ((z - reach) >> 4, (z + reach) >> 4);
         for cx in x0..=x1 {
             for cz in z0..=z1 {
                 if !self.chunks.contains_key(&(cx, cz)) {
@@ -106,11 +128,11 @@ impl Columns {
                 }
             }
         }
-        for dy in -1_i32..=1 {
-            for dx in -1_i32..=1 {
-                for dz in -1_i32..=1 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                for dz in -radius..=radius {
                     let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                    if !(0..256).contains(&ny) {
+                    if (dx, dy, dz) == (0, 0, 0) || !(0..256).contains(&ny) {
                         continue;
                     }
                     let (id, meta) = self.block(nx, ny, nz);
@@ -123,6 +145,58 @@ impl Columns {
                 }
             }
         }
+    }
+
+    /// Generated chunks store tile positions in world coordinates, even at negative X/Z.
+    pub(super) fn spawner(&mut self, x: i32, y: i32, z: i32, mob: &str) {
+        use fastnbt::Value;
+        if !(0..256).contains(&y) {
+            return;
+        }
+        self.set(x, y, z, 52, 0);
+        self.store_tile(
+            x,
+            y,
+            z,
+            "MobSpawner",
+            [
+                ("EntityId", Value::String(mob.into())),
+                ("Delay", Value::Short(20)),
+                ("MinSpawnDelay", Value::Short(200)),
+                ("MaxSpawnDelay", Value::Short(800)),
+                ("SpawnCount", Value::Short(4)),
+                ("MaxNearbyEntities", Value::Short(6)),
+                ("RequiredPlayerRange", Value::Short(16)),
+                ("SpawnRange", Value::Short(4)),
+            ],
+        );
+    }
+
+    /// The block must already be placed. Replacing a tile of the same block
+    /// type also replaces its data, even when the block ID did not change.
+    pub(super) fn store_tile<const N: usize>(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        kind: &str,
+        fields: [(&str, fastnbt::Value); N],
+    ) {
+        use fastnbt::Value;
+        let chunk = self.chunks.get_mut(&(x >> 4, z >> 4)).expect("set loads the chunk");
+        chunk.remove_tile_entity(x & 15, y, z & 15);
+        let Some(Value::List(tiles)) = chunk.level_rest.get_mut("TileEntities") else {
+            unreachable!("generated chunks initialize TileEntities")
+        };
+        let base = [
+            ("id", Value::String(kind.into())),
+            ("x", Value::Int(x)),
+            ("y", Value::Int(y)),
+            ("z", Value::Int(z)),
+        ];
+        tiles.push(Value::Compound(
+            base.into_iter().chain(fields).map(|(k, v)| (k.into(), v)).collect(),
+        ));
     }
 
     pub fn sky(&self, x: i32, y: i32, z: i32) -> u8 {
