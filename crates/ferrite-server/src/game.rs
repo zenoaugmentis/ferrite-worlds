@@ -273,9 +273,6 @@ pub struct Game {
     unsaved_players: HashMap<String, UnsavedPlayer>,
     /// Loaded chunks changed since they were last saved.
     dirty: HashSet<(i32, i32)>,
-    /// Loaded chunks lit for the first time and not otherwise changed:
-    /// written when they leave memory, not by `save-all` (as vanilla).
-    lit: HashSet<(i32, i32)>,
     /// Vanilla's light engine for the Overworld (D13).
     light: Light,
     /// The world's clock (D13): age (`Time`) and time of day (`DayTime`).
@@ -459,7 +456,6 @@ impl Game {
             files: PlayerFiles::new(&options.world_dir),
             unsaved_players: HashMap::new(),
             dirty: HashSet::new(),
-            lit: HashSet::new(),
             light: Light::new(true),
             time: level.time,
             day_time: level.day_time,
@@ -692,7 +688,7 @@ impl Game {
         // The first streaming pass may have skipped this column before
         // its neighbours arrived. Retry on the lighting transition only.
         for coord in self.light.lit.drain(..) {
-            self.lit.insert(coord);
+            self.dirty.insert(coord);
             for player in self.players.values_mut() {
                 if player.view.contains(&coord)
                     && !player.client.may_have(coord)
@@ -1076,9 +1072,8 @@ impl Game {
                 // later read is queued after the write. Vanilla writes every
                 // chunk it unloads; unchanged ones are the same on disk,
                 // except for a first lighting.
-                let lit = self.lit.remove(&chunk);
                 let ticks = self.refresh_tile_ticks(chunk);
-                if (self.dirty.remove(&chunk) || lit || ticks)
+                if (self.dirty.remove(&chunk) || ticks)
                     && let Err(error) = self.loader.save(overworld(chunk.0, chunk.1))
                 {
                     // The I/O thread is gone; keep the chunk in memory.
@@ -2086,7 +2081,7 @@ mod tests {
     }
 
     /// A flat Anvil world, chunks -2..=2, for tests that need a real loader.
-    fn write_flat_world(dir: &std::path::Path) {
+    fn write_flat_world(dir: &std::path::Path, initial_light: bool) {
         use fastnbt::{ByteArray, Value};
         use flate2::Compression;
         use flate2::write::ZlibEncoder;
@@ -2119,7 +2114,7 @@ mod tests {
                         ("xPos".into(), Value::Int(x)),
                         ("zPos".into(), Value::Int(z)),
                         ("TerrainPopulated".into(), Value::Byte(1)),
-                        ("LightPopulated".into(), Value::Byte(1)),
+                        ("LightPopulated".into(), Value::Byte(i8::from(initial_light))),
                         ("Sections".into(), Value::List(vec![section])),
                     ])),
                 )]))
@@ -2152,7 +2147,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("ferrite game test {}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        write_flat_world(&dir);
+        write_flat_world(&dir, true);
         let loader = ChunkLoader::new(WorldReader::open(&dir).unwrap(), 32, 1).unwrap();
         let level = LevelInfo {
             spawn: (8, 4, 8),
@@ -2268,6 +2263,93 @@ mod tests {
             game.metrics().is_none(),
             "nothing collected without --metrics"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lighting_flag_is_saved_without_unloading() {
+        use ferrite_server::world::WorldReader;
+
+        let dir = std::env::temp_dir().join(format!("ferrite game light {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Chunks start with LightPopulated = 0: they need initial lighting.
+        write_flat_world(&dir, false);
+        let loader = ChunkLoader::new(WorldReader::open(&dir).unwrap(), 32, 1).unwrap();
+        let level = LevelInfo {
+            spawn: (8, 4, 8),
+            game_type: 2,
+            generator_name: "flat".into(),
+            map_features: false,
+            hardcore: false,
+            time: 0,
+            day_time: 0,
+            daylight_cycle: true,
+            seed: 0,
+        };
+        let options = GameOptions {
+            view_distance: 1,
+            spawn_protection: 0,
+            creative: false,
+            adventure: false,
+            allow_flight: false,
+            world_dir: dir.clone(),
+            io_threads: 1,
+            metrics: false,
+        };
+        let (_, receiver) = std::sync::mpsc::channel();
+        let mut game = Game::new(loader, level, options, receiver);
+
+        // Load the centre column and its 5x5 neighbourhood, as initial
+        // lighting needs, then publish the finished reads.
+        for x in -2..=2 {
+            for z in -2..=2 {
+                game.loader.request(overworld(x, z)).unwrap();
+            }
+        }
+        for _ in 0..200 {
+            game.loader.publish_ready(32);
+            if (-2..=2).all(|x| {
+                (-2..=2).all(|z| {
+                    matches!(
+                        game.loader.state(overworld(x, z)),
+                        Some(ChunkState::Ready(_))
+                    )
+                })
+            }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Save before lighting: the centre chunk is written with
+        // LightPopulated = 0.
+        game.dirty.insert((0, 0));
+        assert!(game.save(true));
+        let reader = WorldReader::open(&dir).unwrap();
+        let before = reader
+            .read_chunk(Dimension::Overworld, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert!(before.needs_initial_light());
+
+        // Light the centre chunk, then clear the light engine's `modified`
+        // so only the `lit` flag change remains to be saved.
+        game.light
+            .populate(&mut Loaded(&mut game.loader), 0, 0);
+        game.light.modified.clear();
+        // A world tick drains `light.lit` into `dirty`.
+        game.tick_world();
+        assert!(game.dirty.contains(&(0, 0)));
+
+        // Save again: the flag must reach the region file even though the
+        // chunk was never unloaded.
+        assert!(game.save(true));
+        let after = reader
+            .read_chunk(Dimension::Overworld, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert!(after.ready_for_client());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

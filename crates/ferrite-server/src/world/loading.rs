@@ -164,6 +164,9 @@ pub struct ChunkLoader {
     /// on drop to stop queued generation without waiting on its backlog; the
     /// handle is joined after the disk queues and CPU senders are dropped.
     cpu_workers: Vec<(Sender<Request>, Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    /// Join handles for the disk threads, joined on drop after the queues are
+    /// cleared so no queued write or flush is abandoned.
+    disk_workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl ChunkLoader {
@@ -279,6 +282,7 @@ impl ChunkLoader {
         let (wrote, written) = mpsc::channel::<WriteResult>();
         let mut jobs = Vec::with_capacity(workers);
         let mut cpu_workers = Vec::with_capacity(workers);
+        let mut disk_workers = Vec::with_capacity(workers);
         for index in 0..workers {
             let (queue_tx, queue) = mpsc::channel::<Job>();
             let (mut read, mut write) = make(index);
@@ -328,7 +332,7 @@ impl ChunkLoader {
                     Ok::<_, io::Error>(tx)
                 })
                 .transpose()?;
-            thread::Builder::new().name(name).spawn(move || {
+            let handle = thread::Builder::new().name(name).spawn(move || {
                 for job in queue {
                     match job {
                         Job::Read(request) => {
@@ -339,8 +343,19 @@ impl ChunkLoader {
                             // CPU worker; the disk thread does not wait.
                             if let (Ok(None), Some(gen_tx)) = (&result, &gen_tx) {
                                 if request.key.dimension == Dimension::Overworld {
-                                    if gen_tx.send(request).is_err() {
-                                        break;
+                                    // If the CPU worker is gone (cancelled),
+                                    // answer the request as a failure instead
+                                    // of stopping the disk loop: writes and
+                                    // flushes still queued must be processed.
+                                    if let Err(err) = gen_tx.send(request) {
+                                        let completion = Completion {
+                                            request: err.0,
+                                            result: Err(stopped()),
+                                            read_time,
+                                        };
+                                        if completed.send(completion).is_err() {
+                                            break;
+                                        }
                                     }
                                     continue;
                                 }
@@ -371,6 +386,7 @@ impl ChunkLoader {
                 // dropped, so a worker mid-generation exits on its next check.
                 drop(gen_tx);
             })?;
+            disk_workers.push(handle);
             jobs.push(queue_tx);
         }
         Ok(Self {
@@ -387,6 +403,7 @@ impl ChunkLoader {
             held: Vec::new(),
             stats: None,
             cpu_workers,
+            disk_workers,
         })
     }
 
@@ -562,6 +579,9 @@ impl ChunkLoader {
                 .send(Job::Flush(done.clone()))
                 .map_err(|_| stopped())?;
         }
+        // Drop the original sender so `recv` returns once every disk thread
+        // has answered its flush, even if a thread exits without answering.
+        drop(done);
         for _ in &self.jobs {
             wait.recv().map_err(|_| stopped())?;
         }
@@ -650,11 +670,19 @@ impl Drop for ChunkLoader {
         // Drain writes: a write already queued must complete before the
         // loader is gone, but generation is abandoned.
         let _ = self.flush();
-        // Drop the disk queues and the CPU senders so every worker's channel
-        // closes, then join the CPU workers. A worker mid-generation checks
-        // the cancellation flag on its next loop iteration and exits; joining
-        // here guarantees no worker outlives the loader.
+        // Drop the disk queues so every disk thread's channel closes, then
+        // join the disk threads: a queued write or flush must complete before
+        // the loader is gone. Each disk thread drops its CPU sender on exit,
+        // so the CPU workers' channels close too.
         self.jobs.clear();
+        let disk_workers = std::mem::take(&mut self.disk_workers);
+        for handle in disk_workers {
+            let _ = handle.join();
+        }
+        // Drop the CPU senders and join the CPU workers. A worker
+        // mid-generation checks the cancellation flag on its next loop
+        // iteration and exits; joining here guarantees no worker outlives the
+        // loader.
         let cpu_workers = std::mem::take(&mut self.cpu_workers);
         for (sender, _, handle) in cpu_workers {
             drop(sender);
@@ -1272,5 +1300,113 @@ mod tests {
         // Dropping the loader must not process the entire backlog: it cancels
         // generation and joins the CPU worker within a bounded time.
         drop(loader);
+    }
+    #[test]
+    fn cancellation_does_not_skip_queued_writes() {
+        // A single disk thread and a single CPU worker. The first disk read
+        // is blocked on a gate so the remaining reads and writes stay queued
+        // behind it. Cancelling generation must not stop the disk loop: the
+        // queued writes must still run, and flush/drop must finish in bounded
+        // time even though the CPU worker has already stopped.
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (writes_tx, writes_rx) = mpsc::channel::<ChunkKey>();
+        let mut gate_rx = Some(gate_rx);
+        let mut loader = ChunkLoader::with_workers_inner(
+            32,
+            1,
+            |_| {
+                let gate_rx = gate_rx.take().unwrap();
+                let writes_tx = writes_tx.clone();
+                (
+                    Box::new(move |key: ChunkKey| {
+                        // Block the first read; later reads return Ok(None)
+                        // and are forwarded to the CPU worker.
+                        if key.x == 0 {
+                            gate_rx.recv_timeout(TIMEOUT).unwrap();
+                        }
+                        Ok(None)
+                    }),
+                    Box::new(move |key: ChunkKey, _: &Chunk| {
+                        writes_tx.send(key).unwrap();
+                        Ok(())
+                    }),
+                )
+            },
+            Some(move |_| TerrainCache::new(12345).worker()),
+            false,
+        )
+        .unwrap();
+        // Queue several missing Overworld reads. The first blocks the disk
+        // thread; the rest sit in the queue behind it.
+        for x in 0..4 {
+            let key = ChunkKey {
+                dimension: Dimension::Overworld,
+                x,
+                z: 0,
+            };
+            assert_eq!(loader.request(key).unwrap(), RequestStatus::Queued);
+        }
+        // Queue a write behind the blocked read.
+        let write_key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 10,
+            z: 0,
+        };
+        loader
+            .write(write_key, Arc::new(empty_chunk(write_key)))
+            .unwrap();
+        // Cancel generation and stop the CPU worker before the disk thread
+        // reaches the remaining reads. The CPU worker is woken by sending a
+        // dummy request, then it observes the flag and exits.
+        let (sender, cancelled, handle) = loader.cpu_workers.pop().unwrap();
+        cancelled.store(true, Ordering::Relaxed);
+        sender
+            .send(Request {
+                key: write_key,
+                id: u64::MAX,
+            })
+            .unwrap();
+        handle.join().unwrap();
+        // Release the disk gate. The disk thread now processes the remaining
+        // reads (forwarding to a dead CPU worker, which must not break the
+        // loop) and then the queued write.
+        gate_tx.send(()).unwrap();
+        // The write must still be executed.
+        assert_eq!(writes_rx.recv_timeout(TIMEOUT).unwrap(), write_key);
+        let (finished, wait) = mpsc::channel();
+        let join = thread::spawn(move || {
+            assert!(loader.flush().unwrap().is_empty());
+            drop(loader);
+            finished.send(()).unwrap();
+        });
+        wait.recv_timeout(TIMEOUT).expect("flush or drop stalled");
+        join.join().unwrap();
+    }
+    #[test]
+    fn flush_detects_lost_ack() {
+        // A disk thread that exits without answering its flush must not hang
+        // `flush`: the original `done` sender is dropped, so `recv` returns
+        // an error once every disk thread has stopped.
+        let mut loader = ChunkLoader::with_reader(1, |_| Ok(None)).unwrap();
+        // Replace the disk queue with a fresh channel whose receiver we own,
+        // so the real disk thread is gone and no one will answer the flush.
+        let (tx, rx) = mpsc::channel::<Job>();
+        loader.jobs[0] = tx;
+        // A fake worker receives the flush and drops it without answering.
+        let worker = thread::spawn(move || {
+            let Job::Flush(_done) = rx.recv_timeout(TIMEOUT).unwrap() else {
+                panic!("expected a flush job");
+            };
+            // Drop `_done` without sending an ack.
+        });
+        let (finished, wait) = mpsc::channel();
+        let join = thread::spawn(move || {
+            assert!(loader.flush().is_err());
+            drop(loader);
+            finished.send(()).unwrap();
+        });
+        wait.recv_timeout(TIMEOUT).expect("flush or drop stalled");
+        join.join().unwrap();
+        worker.join().unwrap();
     }
 }
