@@ -1,13 +1,14 @@
+use super::generator::populate::{PopulationWorker, TerrainCache};
+use super::{Chunk, Dimension, WorldReader};
+use crate::metrics::Samples;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use super::{Chunk, Dimension, WorldReader};
-use crate::metrics::Samples;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ChunkKey {
@@ -159,6 +160,13 @@ pub struct ChunkLoader {
     /// Kept only once [`ChunkLoader::collect_stats`] is called (`--metrics`):
     /// a server without it collects nothing.
     stats: Option<LoadStats>,
+    /// One cancellation flag and join handle per CPU worker. The flag is set
+    /// on drop to stop queued generation without waiting on its backlog; the
+    /// handle is joined after the disk queues and CPU senders are dropped.
+    cpu_workers: Vec<(Sender<Request>, Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    /// Join handles for the disk threads, joined on drop after the queues are
+    /// cleared so no queued write or flush is abandoned.
+    disk_workers: Vec<thread::JoinHandle<()>>,
 }
 
 impl ChunkLoader {
@@ -175,6 +183,49 @@ impl ChunkLoader {
                 }),
             )
         })
+    }
+
+    /// As [`ChunkLoader::new`], and a missing Overworld chunk is generated
+    /// from `seed` (vanilla's `default` world type, D12). Each I/O thread
+    /// builds its own generator: the chunk depends only on the seed and its
+    /// coordinates, so the thread count and the request order do not change
+    /// it. The generated chunk has decoration but still needs D13 lighting.
+    /// Existing chunks always take precedence over generated terrain.
+    pub fn with_generator(
+        world: WorldReader,
+        capacity: usize,
+        workers: usize,
+        seed: i64,
+    ) -> io::Result<Self> {
+        let structures = world.level_info().map_features;
+        let cache = TerrainCache::new(seed);
+        let world = Arc::new(world);
+        Self::with_workers_inner(
+            capacity,
+            workers,
+            |_| {
+                let reader = Arc::clone(&world);
+                let writer = Arc::clone(&world);
+                (
+                    Box::new(move |key: ChunkKey| {
+                        if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
+                            return Ok(Some(chunk));
+                        }
+                        Ok(None)
+                    }),
+                    Box::new(move |key: ChunkKey, chunk: &Chunk| {
+                        writer.write_chunk(key.dimension, key.x, key.z, chunk)
+                    }),
+                )
+            },
+            Some(move |_| {
+                // One generator per CPU worker: the chunk depends only on the
+                // seed and its coordinates, so the worker count and request
+                // order do not change it.
+                cache.worker()
+            }),
+            structures,
+        )
     }
 
     #[cfg(test)]
@@ -199,7 +250,28 @@ impl ChunkLoader {
     pub fn with_workers(
         capacity: usize,
         workers: usize,
+        make: impl FnMut(usize) -> (ReadFn, WriteFn),
+    ) -> io::Result<Self> {
+        Self::with_workers_inner(
+            capacity,
+            workers,
+            make,
+            None::<fn(usize) -> PopulationWorker>,
+            false,
+        )
+    }
+    /// As [`ChunkLoader::with_workers`], plus a generation factory. When a
+    /// disk read returns `Ok(None)` for an Overworld chunk, the request is
+    /// forwarded to a dedicated CPU worker (one per I/O thread) that owns a
+    /// generator and sends the completion back under the original request id.
+    /// Writes and flushes bypass generation entirely, so a slow generator
+    /// never delays saving or stopping the server.
+    fn with_workers_inner(
+        capacity: usize,
+        workers: usize,
         mut make: impl FnMut(usize) -> (ReadFn, WriteFn),
+        mut make_generator: Option<impl FnMut(usize) -> PopulationWorker>,
+        structures: bool,
     ) -> io::Result<Self> {
         if capacity == 0 {
             return Err(io::Error::new(
@@ -213,13 +285,14 @@ impl ChunkLoader {
                 "chunk loader needs at least one I/O thread",
             ));
         }
-
         // Reads are limited by `outstanding`: every completion still counts
         // against capacity until publish_ready drains it. Writes are not
         // limited; they must never be dropped.
         let (completed, completions) = mpsc::channel();
         let (wrote, written) = mpsc::channel::<WriteResult>();
         let mut jobs = Vec::with_capacity(workers);
+        let mut cpu_workers = Vec::with_capacity(workers);
+        let mut disk_workers = Vec::with_capacity(workers);
         for index in 0..workers {
             let (queue_tx, queue) = mpsc::channel::<Job>();
             let (mut read, mut write) = make(index);
@@ -230,13 +303,73 @@ impl ChunkLoader {
             } else {
                 format!("ferrite-chunk-io-{index}")
             };
-            thread::Builder::new().name(name).spawn(move || {
+            // A dedicated CPU worker owns the generator for this I/O thread.
+            // The disk thread forwards missing Overworld chunks to it and
+            // keeps processing writes and flushes while generation runs.
+            let gen_tx = make_generator
+                .as_mut()
+                .map(|make| {
+                    let (tx, rx) = mpsc::channel::<Request>();
+                    let mut generator = make(index);
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let cancelled_thread = Arc::clone(&cancelled);
+                    let completed = completed.clone();
+                    let name = if workers == 1 {
+                        "ferrite-chunk-gen".to_owned()
+                    } else {
+                        format!("ferrite-chunk-gen-{index}")
+                    };
+                    let handle = thread::Builder::new().name(name).spawn(move || {
+                        for request in rx {
+                            if cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let started = Instant::now();
+                            let result =
+                                generator.generate(request.key.x, request.key.z, structures);
+                            let read_time = started.elapsed();
+                            let completion = Completion {
+                                request,
+                                result: Ok(Some(result)),
+                                read_time,
+                            };
+                            if completed.send(completion).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                    cpu_workers.push((tx.clone(), cancelled_thread, handle));
+                    Ok::<_, io::Error>(tx)
+                })
+                .transpose()?;
+            let handle = thread::Builder::new().name(name).spawn(move || {
                 for job in queue {
                     match job {
                         Job::Read(request) => {
                             let started = Instant::now();
                             let result = read(request.key);
                             let read_time = started.elapsed();
+                            // A missing Overworld chunk is generated on the
+                            // CPU worker; the disk thread does not wait.
+                            if let (Ok(None), Some(gen_tx)) = (&result, &gen_tx) {
+                                if request.key.dimension == Dimension::Overworld {
+                                    // If the CPU worker is gone (cancelled),
+                                    // answer the request as a failure instead
+                                    // of stopping the disk loop: writes and
+                                    // flushes still queued must be processed.
+                                    if let Err(err) = gen_tx.send(request) {
+                                        let completion = Completion {
+                                            request: err.0,
+                                            result: Err(stopped()),
+                                            read_time,
+                                        };
+                                        if completed.send(completion).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                             let completion = Completion {
                                 request,
                                 result,
@@ -257,10 +390,15 @@ impl ChunkLoader {
                         }
                     }
                 }
+                // The disk thread is gone: drop the CPU sender so the CPU
+                // worker's channel closes and it stops generating. The
+                // cancellation flag is set by `Drop` before the senders are
+                // dropped, so a worker mid-generation exits on its next check.
+                drop(gen_tx);
             })?;
+            disk_workers.push(handle);
             jobs.push(queue_tx);
         }
-
         Ok(Self {
             jobs,
             completions,
@@ -274,6 +412,8 @@ impl ChunkLoader {
             delays: Vec::new(),
             held: Vec::new(),
             stats: None,
+            cpu_workers,
+            disk_workers,
         })
     }
 
@@ -449,6 +589,9 @@ impl ChunkLoader {
                 .send(Job::Flush(done.clone()))
                 .map_err(|_| stopped())?;
         }
+        // Drop the original sender so `recv` returns once every disk thread
+        // has answered its flush, even if a thread exits without answering.
+        drop(done);
         for _ in &self.jobs {
             wait.recv().map_err(|_| stopped())?;
         }
@@ -524,7 +667,39 @@ impl ChunkLoader {
         loaded
     }
 }
-
+impl Drop for ChunkLoader {
+    fn drop(&mut self) {
+        // Stop queued generation without waiting on its backlog: set each
+        // CPU worker's cancellation flag, then drain any writes still in
+        // flight so nothing is lost. The disk threads exit when their queue
+        // senders are dropped, and each one drops its CPU sender so the CPU
+        // worker's channel closes.
+        for (_, cancelled, _) in &self.cpu_workers {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        // Drain writes: a write already queued must complete before the
+        // loader is gone, but generation is abandoned.
+        let _ = self.flush();
+        // Drop the disk queues so every disk thread's channel closes, then
+        // join the disk threads: a queued write or flush must complete before
+        // the loader is gone. Each disk thread drops its CPU sender on exit,
+        // so the CPU workers' channels close too.
+        self.jobs.clear();
+        let disk_workers = std::mem::take(&mut self.disk_workers);
+        for handle in disk_workers {
+            let _ = handle.join();
+        }
+        // Drop the CPU senders and join the CPU workers. A worker
+        // mid-generation checks the cancellation flag on its next loop
+        // iteration and exits; joining here guarantees no worker outlives the
+        // loader.
+        let cpu_workers = std::mem::take(&mut self.cpu_workers);
+        for (sender, _, handle) in cpu_workers {
+            drop(sender);
+            let _ = handle.join();
+        }
+    }
+}
 fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "chunk I/O thread stopped")
 }
@@ -557,6 +732,7 @@ mod tests {
             light: crate::world::light::ChunkLight::new([0; 256]),
             tile_ticks: Vec::new(),
             stored_tile_ticks: false,
+            needs_initial_save: false,
             level_rest: Default::default(),
             root_rest: Default::default(),
         }
@@ -914,5 +1090,336 @@ mod tests {
         shutdown_tx.send(Ok(())).unwrap();
         ticks.join().unwrap().unwrap();
         println!("D07: three server ticks ran with the first chunk ready and the second held");
+    }
+
+    #[test]
+    fn map_features_control_generation_and_saved_chunks_take_precedence() {
+        use crate::world::{generator::Generator, light::Light};
+        use fastnbt::Value;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-map-features-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(WorldReader::open(&dir).unwrap().level_info().map_features);
+        let key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: -26,
+            z: 49,
+        };
+        let load = |enabled: bool| {
+            let data = Value::Compound(HashMap::from([
+                ("version".into(), Value::Int(19133)),
+                ("RandomSeed".into(), Value::Long(12345)),
+                ("MapFeatures".into(), Value::Byte(i8::from(enabled))),
+            ]));
+            let file = std::fs::File::create(dir.join("level.dat")).unwrap();
+            let mut gzip = GzEncoder::new(file, Compression::default());
+            gzip.write_all(&fastnbt::to_bytes(&HashMap::from([("Data", data)])).unwrap())
+                .unwrap();
+            gzip.finish().unwrap();
+            let world = WorldReader::open(&dir).unwrap();
+            let level = world.level_info();
+            assert_eq!(level.map_features, enabled);
+            let mut loader = ChunkLoader::with_generator(world, 8, 2, level.seed).unwrap();
+            loader.request(key).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while loader.outstanding() > 0 {
+                loader.publish_ready(8);
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let Some(ChunkState::Ready(chunk)) = loader.state(key) else {
+                panic!("missing test chunk");
+            };
+            (**chunk).clone()
+        };
+        let plain = load(false);
+        assert_ne!(plain.block(1, 66, 1).unwrap().id, 85);
+        let hut = load(true);
+        assert_eq!(hut.block(1, 66, 1).unwrap().id, 85);
+        assert!(hut.needs_initial_save);
+        assert!(hut.terrain_populated && !hut.ready_for_client());
+
+        let mut chunks = HashMap::from([((key.x, key.z), hut)]);
+        let mut light = Light::new(true);
+        light.tick_chunk(&mut chunks, key.x, key.z);
+        assert!(!chunks[&(key.x, key.z)].ready_for_client());
+        let generator = Generator::new(12345);
+        for x in key.x - 2..=key.x + 2 {
+            for z in key.z - 2..=key.z + 2 {
+                chunks
+                    .entry((x, z))
+                    .or_insert_with(|| generator.chunk(x, z));
+            }
+        }
+        light.tick_chunk(&mut chunks, key.x, key.z);
+        let lit = &chunks[&(key.x, key.z)];
+        assert!(lit.ready_for_client());
+        WorldReader::open(&dir)
+            .unwrap()
+            .write_chunk(key.dimension, key.x, key.z, lit)
+            .unwrap();
+        let restored = load(false);
+        assert!(!restored.needs_initial_save);
+        assert!(restored.ready_for_client());
+        assert_eq!(restored.biomes(), lit.biomes());
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    assert_eq!(restored.block(x, y, z), lit.block(x, y, z));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_overworld_chunk_is_generated_the_same_on_every_thread() {
+        let dir = std::env::temp_dir().join(format!("ferrite gen {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let world = WorldReader::open(&dir).unwrap();
+        let stored = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 0,
+            z: 0,
+        };
+        let mut on_disk = empty_chunk(stored);
+        on_disk
+            .level_rest
+            .insert("xPos".into(), fastnbt::Value::Int(0));
+        on_disk
+            .level_rest
+            .insert("zPos".into(), fastnbt::Value::Int(0));
+        on_disk.set_block(0, 255, 0, 49, 0).unwrap();
+        world
+            .write_chunk(Dimension::Overworld, 0, 0, &on_disk)
+            .unwrap();
+
+        let generated = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 3,
+            z: -2,
+        };
+        let nether = ChunkKey {
+            dimension: Dimension::Nether,
+            ..generated
+        };
+        let column = |chunk: &Chunk| {
+            let mut cells = Vec::new();
+            for y in 0..256 {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let block = chunk.block(x, y, z).unwrap();
+                        if block.id != 0 {
+                            cells.push((x, y, z, block.id, block.meta));
+                        }
+                    }
+                }
+            }
+            cells
+        };
+        let load = |workers: usize| {
+            let world = WorldReader::open(&dir).unwrap();
+            let mut loader = ChunkLoader::with_generator(world, 8, workers, 42).unwrap();
+            loader.request(stored).unwrap();
+            loader.request(generated).unwrap();
+            loader.request(nether).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while loader.outstanding() != 0 {
+                loader.publish_ready(8);
+                assert!(Instant::now() < deadline, "generator did not finish");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let Some(ChunkState::Ready(stored_chunk)) = loader.state(stored) else {
+                panic!("stored chunk was not read");
+            };
+            assert_eq!(stored_chunk.block(0, 255, 0).unwrap().id, 49);
+            let Some(ChunkState::Ready(made)) = loader.state(generated) else {
+                panic!("missing chunk was not generated");
+            };
+            assert!(made.terrain_populated);
+            assert!(!made.light_populated);
+            assert!(!made.ready_for_client());
+            assert!(matches!(loader.state(nether), Some(ChunkState::Missing)));
+            column(made)
+        };
+
+        let one = load(1);
+        let four = load(4);
+        assert_eq!(one, four);
+        assert!(one.iter().any(|&(_, y, _, id, _)| y == 0 && id == 7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn writes_and_flushes_bypass_generation_backlog() {
+        // A full generation backlog must not delay a write or a flush: the
+        // disk thread forwards missing Overworld chunks to the CPU worker and
+        // keeps processing writes and flushes while generation runs.
+        let cache = TerrainCache::new(12345);
+        let mut loader = ChunkLoader::with_workers_inner(
+            32,
+            1,
+            |_| {
+                (
+                    Box::new(|_: ChunkKey| Ok(None)),
+                    Box::new(|_: ChunkKey, _: &Chunk| Ok(())),
+                )
+            },
+            Some(move |_| cache.worker()),
+            false,
+        )
+        .unwrap();
+        // Queue 32 distinct Overworld chunks; every read returns Ok(None), so
+        // each is forwarded to the CPU worker and the generation backlog fills.
+        for x in 0..32 {
+            let key = ChunkKey {
+                dimension: Dimension::Overworld,
+                x,
+                z: 0,
+            };
+            assert_eq!(loader.request(key).unwrap(), RequestStatus::Queued);
+        }
+        // Enqueue a write and flush it. The write must complete even though
+        // the generation backlog is still pending.
+        let key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 0,
+            z: 0,
+        };
+        loader.write(key, Arc::new(empty_chunk(key))).unwrap();
+        assert!(loader.flush().unwrap().is_empty());
+        // The write was processed: poll_writes cleared it from `unsaved`.
+        assert!(loader.unsaved.is_empty());
+        // The generation backlog is still pending: fewer than 32 completions
+        // have arrived, because generation is slow relative to the write.
+        let mut completed = 0;
+        while let Ok(completion) = loader.completions.try_recv() {
+            let _ = completion;
+            completed += 1;
+        }
+        assert!(
+            completed < 32,
+            "generation backlog was unexpectedly drained"
+        );
+        // Dropping the loader must not process the entire backlog: it cancels
+        // generation and joins the CPU worker within a bounded time.
+        drop(loader);
+    }
+    #[test]
+    fn cancellation_does_not_skip_queued_writes() {
+        // A single disk thread and a single CPU worker. The first disk read
+        // is blocked on a gate so the remaining reads and writes stay queued
+        // behind it. Cancelling generation must not stop the disk loop: the
+        // queued writes must still run, and flush/drop must finish in bounded
+        // time even though the CPU worker has already stopped.
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let (writes_tx, writes_rx) = mpsc::channel::<ChunkKey>();
+        let mut gate_rx = Some(gate_rx);
+        let mut loader = ChunkLoader::with_workers_inner(
+            32,
+            1,
+            |_| {
+                let gate_rx = gate_rx.take().unwrap();
+                let writes_tx = writes_tx.clone();
+                (
+                    Box::new(move |key: ChunkKey| {
+                        // Block the first read; later reads return Ok(None)
+                        // and are forwarded to the CPU worker.
+                        if key.x == 0 {
+                            gate_rx.recv_timeout(TIMEOUT).unwrap();
+                        }
+                        Ok(None)
+                    }),
+                    Box::new(move |key: ChunkKey, _: &Chunk| {
+                        writes_tx.send(key).unwrap();
+                        Ok(())
+                    }),
+                )
+            },
+            Some(move |_| TerrainCache::new(12345).worker()),
+            false,
+        )
+        .unwrap();
+        // Queue several missing Overworld reads. The first blocks the disk
+        // thread; the rest sit in the queue behind it.
+        for x in 0..4 {
+            let key = ChunkKey {
+                dimension: Dimension::Overworld,
+                x,
+                z: 0,
+            };
+            assert_eq!(loader.request(key).unwrap(), RequestStatus::Queued);
+        }
+        // Queue a write behind the blocked read.
+        let write_key = ChunkKey {
+            dimension: Dimension::Overworld,
+            x: 10,
+            z: 0,
+        };
+        loader
+            .write(write_key, Arc::new(empty_chunk(write_key)))
+            .unwrap();
+        // Cancel generation and stop the CPU worker before the disk thread
+        // reaches the remaining reads. The CPU worker is woken by sending a
+        // dummy request, then it observes the flag and exits.
+        let (sender, cancelled, handle) = loader.cpu_workers.pop().unwrap();
+        cancelled.store(true, Ordering::Relaxed);
+        sender
+            .send(Request {
+                key: write_key,
+                id: u64::MAX,
+            })
+            .unwrap();
+        handle.join().unwrap();
+        // Release the disk gate. The disk thread now processes the remaining
+        // reads (forwarding to a dead CPU worker, which must not break the
+        // loop) and then the queued write.
+        gate_tx.send(()).unwrap();
+        // The write must still be executed.
+        assert_eq!(writes_rx.recv_timeout(TIMEOUT).unwrap(), write_key);
+        let (finished, wait) = mpsc::channel();
+        let join = thread::spawn(move || {
+            assert!(loader.flush().unwrap().is_empty());
+            drop(loader);
+            finished.send(()).unwrap();
+        });
+        wait.recv_timeout(TIMEOUT).expect("flush or drop stalled");
+        join.join().unwrap();
+    }
+    #[test]
+    fn flush_detects_lost_ack() {
+        // A disk thread that exits without answering its flush must not hang
+        // `flush`: the original `done` sender is dropped, so `recv` returns
+        // an error once every disk thread has stopped.
+        let mut loader = ChunkLoader::with_reader(1, |_| Ok(None)).unwrap();
+        // Replace the disk queue with a fresh channel whose receiver we own,
+        // so the real disk thread is gone and no one will answer the flush.
+        let (tx, rx) = mpsc::channel::<Job>();
+        loader.jobs[0] = tx;
+        // A fake worker receives the flush and drops it without answering.
+        let worker = thread::spawn(move || {
+            let Job::Flush(_done) = rx.recv_timeout(TIMEOUT).unwrap() else {
+                panic!("expected a flush job");
+            };
+            // Drop `_done` without sending an ack.
+        });
+        let (finished, wait) = mpsc::channel();
+        let join = thread::spawn(move || {
+            assert!(loader.flush().is_err());
+            drop(loader);
+            finished.send(()).unwrap();
+        });
+        wait.recv_timeout(TIMEOUT).expect("flush or drop stalled");
+        join.join().unwrap();
+        worker.join().unwrap();
     }
 }
