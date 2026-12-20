@@ -59,7 +59,9 @@ fn compare(passages: bool, stairs: bool, full: bool) {
     for x in cx - 4..=cx + 3 {
         for z in cz - 4..=cz + 3 {
             let mut rng = JavaRandom::new(
-                (mx.wrapping_mul(x as i64).wrapping_add(mz.wrapping_mul(z as i64))) ^ seed,
+                (mx.wrapping_mul(x as i64)
+                    .wrapping_add(mz.wrapping_mul(z as i64)))
+                    ^ seed,
             );
             let clip = Bounds::chunk(x, z);
             if full {
@@ -133,8 +135,14 @@ fn compare(passages: bool, stairs: bool, full: bool) {
                 .or_else(|| {
                     if chests.len() != expected.len() {
                         Some((
-                            chests.get(chests.len().min(expected.len())).cloned().unwrap_or_default(),
-                            expected.get(chests.len().min(expected.len())).map(|s| (*s).to_string()).unwrap_or_default(),
+                            chests
+                                .get(chests.len().min(expected.len()))
+                                .cloned()
+                                .unwrap_or_default(),
+                            expected
+                                .get(chests.len().min(expected.len()))
+                                .map(|s| (*s).to_string())
+                                .unwrap_or_default(),
                         ))
                     } else {
                         None
@@ -221,18 +229,21 @@ fn passage_torch_faces_support() {
         for z in 55..=62 {
             let clip = Bounds::chunk(x, z);
             let mut rng = JavaRandom::new(
-                mx.wrapping_mul(x as i64).wrapping_add(mz.wrapping_mul(z as i64)) ^ seed,
+                mx.wrapping_mul(x as i64)
+                    .wrapping_add(mz.wrapping_mul(z as i64))
+                    ^ seed,
             );
             pieces.retain(|&piece| {
-                !piece.bounds.intersects(clip) || super::passages::place(piece, &mut c, &mut rng, clip)
+                !piece.bounds.intersects(clip)
+                    || super::passages::place(piece, &mut c, &mut rng, clip)
             });
         }
     }
     assert_eq!(c.block(-693, 31, 925), (50, 4));
 }
 fn check_saved(c: &Columns, x: i32, y: i32, z: i32) {
-    use fastnbt::Value;
     use crate::world::{Chunk, Dimension};
+    use fastnbt::Value;
     let bytes = c.chunks[&(x >> 4, z >> 4)].encode().unwrap();
     let saved = Chunk::decode(&bytes, Dimension::Overworld, x >> 4, z >> 4).unwrap();
     assert_eq!(saved.block_id(x & 15, y, z & 15), 52);

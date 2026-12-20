@@ -45,8 +45,7 @@ fn fixture_parses_and_totals_twelve_starts() {
     let mut lines = fixture.lines();
     let comment = lines.next().expect("fixture must have a SHA-256 comment");
     assert_eq!(
-        comment,
-        "# sha256 8a201210861aa0d6e6d7278af53fa44e3bb0341289e19a747d85c638f205a5c0",
+        comment, "# sha256 8a201210861aa0d6e6d7278af53fa44e3bb0341289e19a747d85c638f205a5c0",
         "fixture SHA-256 comment must match the measured Java dump"
     );
     let parsed = stronghold::parse(fixture);
@@ -54,7 +53,10 @@ fn fixture_parses_and_totals_twelve_starts() {
     assert_eq!(parsed.len(), 12, "expected 12 starts, got {}", parsed.len());
     // The piece counts must total 2094.
     let total_parts: usize = parsed.iter().map(|s| s.count).sum();
-    assert_eq!(total_parts, 2094, "expected 2094 total parts, got {total_parts}");
+    assert_eq!(
+        total_parts, 2094,
+        "expected 2094 total parts, got {total_parts}"
+    );
     // Every seed in the fixture must be one of the four required seeds.
     for start in &parsed {
         assert!(
@@ -97,7 +99,9 @@ fn planner_matches_all_fixture_headers() {
             plan.pieces.len(),
             start.count,
             "seed {} ({}, {}): piece count",
-            start.seed, start.cx, start.cz
+            start.seed,
+            start.cx,
+            start.cz
         );
         assert_eq!(
             plan.next_long, start.next_long,
@@ -161,10 +165,7 @@ fn stronghold_full_java_layouts() {
         // reported with the raw line and the planned piece.
         for (i, (line, p)) in rows.clone().zip(&plan.pieces).enumerate() {
             let pf: Vec<&str> = line.split_whitespace().collect();
-            assert_eq!(
-                pf[1], p.id,
-                "{header} piece {i} {line} vs {p:?}"
-            );
+            assert_eq!(pf[1], p.id, "{header} piece {i} {line} vs {p:?}");
             assert!(
                 (0..5).contains(&p.door),
                 "{header} piece {i} {line} vs {p:?}: door {} out of range 0..5",
@@ -174,17 +175,26 @@ fn stronghold_full_java_layouts() {
         // Compare every piece row in order first, so a divergence surfaces with
         // full context before any count/RNG mismatch.
         for (i, p) in plan.pieces.iter().enumerate() {
-            let line = rows.next().unwrap_or_else(|| {
-                panic!("seed {seed} ({cx}, {cz}): dump ended before piece {i}")
-            });
+            let line = rows
+                .next()
+                .unwrap_or_else(|| panic!("seed {seed} ({cx}, {cz}): dump ended before piece {i}"));
             let pf: Vec<&str> = line.split_whitespace().collect();
-            assert_eq!(pf[0], "P", "seed {seed} ({cx}, {cz}) piece {i}: expected 'P' row: {line:?}");
+            assert_eq!(
+                pf[0], "P",
+                "seed {seed} ({cx}, {cz}) piece {i}: expected 'P' row: {line:?}"
+            );
             let b = p.bounds;
             let expected = format!(
                 "P {} {} {} {} {} {} {} {} {}",
                 p.id, p.depth, p.orientation, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z
             );
-            let prev = plan.pieces[..i].iter().rev().take(2).map(|q| format!("{q:?}")).collect::<Vec<_>>().join(" | ");
+            let prev = plan.pieces[..i]
+                .iter()
+                .rev()
+                .take(2)
+                .map(|q| format!("{q:?}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
             assert_eq!(
                 line, expected,
                 "seed {seed} ({cx}, {cz}) piece {i} diverges; previous 2 pieces: {prev}"

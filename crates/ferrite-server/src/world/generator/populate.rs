@@ -36,7 +36,14 @@ impl Columns {
 
     fn raw_chunk(&self, cx: i32, cz: i32) -> Chunk {
         let raw = self.terrain.provide(cx, cz);
-        Chunk::generated(Dimension::Overworld, cx, cz, &raw.blocks, &raw.meta, raw.biomes)
+        Chunk::generated(
+            Dimension::Overworld,
+            cx,
+            cz,
+            &raw.blocks,
+            &raw.meta,
+            raw.biomes,
+        )
     }
 
     pub(super) fn generate(&mut self, cx: i32, cz: i32) -> bool {
@@ -46,7 +53,8 @@ impl Columns {
         let chunk = self.raw_chunk(cx, cz);
         self.chunks.insert((cx, cz), chunk);
         if self.structures {
-            self.structure_starts.prepare(self.seed, &self.terrain, cx, cz);
+            self.structure_starts
+                .prepare(self.seed, &self.terrain, cx, cz);
         }
         true
     }
@@ -54,16 +62,31 @@ impl Columns {
     /// `Chunk.populateChunk`. `chunkExists` does not generate. The duplicate
     /// exists-checks in the bytecode do not change the condition.
     fn trigger(&mut self, x: i32, z: i32) {
-        if !self.populated(x, z) && self.exists(x + 1, z + 1) && self.exists(x, z + 1) && self.exists(x + 1, z) {
+        if !self.populated(x, z)
+            && self.exists(x + 1, z + 1)
+            && self.exists(x, z + 1)
+            && self.exists(x + 1, z)
+        {
             self.populate_at(x, z);
         }
-        if self.exists(x - 1, z) && !self.populated(x - 1, z) && self.exists(x - 1, z + 1) && self.exists(x, z + 1) {
+        if self.exists(x - 1, z)
+            && !self.populated(x - 1, z)
+            && self.exists(x - 1, z + 1)
+            && self.exists(x, z + 1)
+        {
             self.populate_at(x - 1, z);
         }
-        if self.exists(x, z - 1) && !self.populated(x, z - 1) && self.exists(x + 1, z - 1) && self.exists(x + 1, z) {
+        if self.exists(x, z - 1)
+            && !self.populated(x, z - 1)
+            && self.exists(x + 1, z - 1)
+            && self.exists(x + 1, z)
+        {
             self.populate_at(x, z - 1);
         }
-        if self.exists(x - 1, z - 1) && !self.populated(x - 1, z - 1) && self.exists(x, z - 1) && self.exists(x - 1, z)
+        if self.exists(x - 1, z - 1)
+            && !self.populated(x - 1, z - 1)
+            && self.exists(x, z - 1)
+            && self.exists(x - 1, z)
         {
             self.populate_at(x - 1, z - 1);
         }
@@ -74,12 +97,17 @@ impl Columns {
     }
 
     fn populated(&self, x: i32, z: i32) -> bool {
-        self.chunks.get(&(x, z)).is_some_and(|chunk| chunk.terrain_populated)
+        self.chunks
+            .get(&(x, z))
+            .is_some_and(|chunk| chunk.terrain_populated)
     }
 
     fn populate_at(&mut self, cx: i32, cz: i32) {
         {
-            let chunk = self.chunks.get_mut(&(cx, cz)).expect("chunk is loaded before populate");
+            let chunk = self
+                .chunks
+                .get_mut(&(cx, cz))
+                .expect("chunk is loaded before populate");
             if chunk.terrain_populated {
                 return;
             }
@@ -178,8 +206,9 @@ impl PopulationWorker {
 
     fn reserve(&mut self, cx: i32, cz: i32) {
         let radius = POPULATION_RADIUS + READ_RADIUS;
-        self.raw
-            .retain(|&(x, z), _| x.abs_diff(cx) <= radius as u32 && z.abs_diff(cz) <= radius as u32);
+        self.raw.retain(|&(x, z), _| {
+            x.abs_diff(cx) <= radius as u32 && z.abs_diff(cz) <= radius as u32
+        });
         let mut index = self.cache.index.lock().expect("terrain index poisoned");
         index.retain(|_, slot| slot.strong_count() != 0);
         for x in cx - radius..=cx + radius {
@@ -244,10 +273,19 @@ impl PopulationWorker {
         }
         #[cfg(test)]
         let t_populate = timing.then(std::time::Instant::now);
-        let chunk = columns.chunks.remove(&(cx, cz)).expect("the target was generated");
+        let chunk = columns
+            .chunks
+            .remove(&(cx, cz))
+            .expect("the target was generated");
         #[cfg(test)]
-        if let (Some(t0), Some(t_reserve), Some(t_columns), Some(t_raw), Some(t_prepare), Some(t_populate)) =
-            (t0, t_reserve, t_columns, t_raw, t_prepare, t_populate)
+        if let (
+            Some(t0),
+            Some(t_reserve),
+            Some(t_columns),
+            Some(t_raw),
+            Some(t_prepare),
+            Some(t_populate),
+        ) = (t0, t_reserve, t_columns, t_raw, t_prepare, t_populate)
         {
             let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
             println!(
@@ -316,11 +354,15 @@ mod tests {
             let tag = tiles
                 .iter()
                 .find_map(|tile| match tile {
-                    Value::Compound(tag) if tag["id"] == Value::String("MobSpawner".into()) => Some(tag),
+                    Value::Compound(tag) if tag["id"] == Value::String("MobSpawner".into()) => {
+                        Some(tag)
+                    }
                     _ => None,
                 })
                 .expect("missing dungeon spawner");
-            let Value::String(mob) = &tag["EntityId"] else { panic!() };
+            let Value::String(mob) = &tag["EntityId"] else {
+                panic!()
+            };
             writeln!(actual, "room {seed} {mob} {next}").unwrap();
             assert_eq!(tag["x"], Value::Int(x));
             for (field, value) in [
@@ -336,11 +378,14 @@ mod tests {
             }
             let mut rows = std::collections::BTreeMap::new();
             for tile in tiles {
-                let Value::Compound(chest) = tile else { panic!() };
+                let Value::Compound(chest) = tile else {
+                    panic!()
+                };
                 if chest["id"] != Value::String("Chest".into()) {
                     continue;
                 }
-                let (Value::Int(cx), Value::Int(cz), Value::List(items)) = (&chest["x"], &chest["z"], &chest["Items"])
+                let (Value::Int(cx), Value::Int(cz), Value::List(items)) =
+                    (&chest["x"], &chest["z"], &chest["Items"])
                 else {
                     panic!()
                 };
@@ -375,7 +420,9 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 Value::Compound(t)
-                    if t["x"] == Value::Int(-1408) && t["z"] == Value::Int(-33) && t["y"] == Value::Int(43) =>
+                    if t["x"] == Value::Int(-1408)
+                        && t["z"] == Value::Int(-33)
+                        && t["y"] == Value::Int(43) =>
                 {
                     Some(t)
                 }
@@ -407,7 +454,9 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 Value::Compound(t)
-                    if t["x"] == Value::Int(-725) && t["z"] == Value::Int(956) && t["y"] == Value::Int(38) =>
+                    if t["x"] == Value::Int(-725)
+                        && t["z"] == Value::Int(956)
+                        && t["y"] == Value::Int(38) =>
                 {
                     Some(t)
                 }
@@ -457,7 +506,10 @@ mod tests {
         let again = isolated_chunk(12345, 81, -81, true);
         let again_bytes = again.encode().unwrap();
         let again_saved = Chunk::decode(&again_bytes, Dimension::Overworld, 81, -81).unwrap();
-        assert_eq!(again_saved.level_rest["Entities"], saved.level_rest["Entities"]);
+        assert_eq!(
+            again_saved.level_rest["Entities"],
+            saved.level_rest["Entities"]
+        );
     }
     /// `tools/Oracle1710.java pop`, using the structures flag in the header. The file is not committed.
     /// `FERRITE_ORACLE` is the dump and `FERRITE_GEN_SEED` is its seed.
@@ -478,11 +530,18 @@ mod tests {
         let (mut deep, mut high) = (0, 0);
         let mut populated = 0;
         let mut biome_diffs = 0;
-        let mut pairs: std::collections::BTreeMap<(u16, u16), (u32, u32)> = std::collections::BTreeMap::new();
+        let mut pairs: std::collections::BTreeMap<(u16, u16), (u32, u32)> =
+            std::collections::BTreeMap::new();
         for record in &dump.records {
             let (cx, cz) = (record.cx, record.cz);
-            let ours = world.chunks.get(&(cx, cz)).expect("rectangle covers the dump");
-            assert_eq!(ours.terrain_populated, record.populated, "populated flag ({cx},{cz})");
+            let ours = world
+                .chunks
+                .get(&(cx, cz))
+                .expect("rectangle covers the dump");
+            assert_eq!(
+                ours.terrain_populated, record.populated,
+                "populated flag ({cx},{cz})"
+            );
             if ours.terrain_populated {
                 populated += 1;
             }
@@ -535,7 +594,9 @@ mod tests {
     fn witches(chunk: &Chunk, cx: i32, cz: i32) -> Vec<(String, i64, i64)> {
         use fastnbt::Value::*;
         let saved = Chunk::decode(&chunk.encode().unwrap(), Dimension::Overworld, cx, cz).unwrap();
-        let List(entries) = &saved.level_rest["Entities"] else { panic!() };
+        let List(entries) = &saved.level_rest["Entities"] else {
+            panic!()
+        };
         let mut result = Vec::new();
         for entry in entries {
             let Compound(t) = entry else { panic!() };
@@ -543,10 +604,19 @@ mod tests {
                 continue;
             }
             let List(pos) = &t["Pos"] else { panic!() };
-            let [Double(x), Double(y), Double(z)] = pos.as_slice() else { panic!() };
+            let [Double(x), Double(y), Double(z)] = pos.as_slice() else {
+                panic!()
+            };
             assert_eq!((x.floor() as i32 >> 4, z.floor() as i32 >> 4), (cx, cz));
             assert_eq!(t["HealF"], Float(26.0));
-            let (Short(h), Byte(p), Long(a), Long(b)) = (&t["Health"], &t["PersistenceRequired"], &t["UUIDMost"], &t["UUIDLeast"]) else { panic!() };
+            let (Short(h), Byte(p), Long(a), Long(b)) = (
+                &t["Health"],
+                &t["PersistenceRequired"],
+                &t["UUIDMost"],
+                &t["UUIDLeast"],
+            ) else {
+                panic!()
+            };
             result.push((format!("Witch {x:.1} {y:.1} {z:.1} {h} {p}"), *a, *b));
         }
         result.sort();
@@ -564,7 +634,12 @@ mod tests {
             assert!(run(false).is_empty());
         }
     }
-    fn isolated_differences(seed: i64, structures: bool, path: &str, record: &oracle::Record<'_>) -> usize {
+    fn isolated_differences(
+        seed: i64,
+        structures: bool,
+        path: &str,
+        record: &oracle::Record<'_>,
+    ) -> usize {
         let chunk = isolated_chunk(seed, record.cx, record.cz, structures);
         if let Ok(expected) = std::fs::read_to_string(format!("{path}.witches")) {
             assert_eq!(
@@ -610,7 +685,12 @@ mod tests {
         }
         differences
             + (0..256)
-                .filter(|&index| chunk.biome((index % 16) as i32, (index / 16) as i32).unwrap() != record.biomes[index])
+                .filter(|&index| {
+                    chunk
+                        .biome((index % 16) as i32, (index / 16) as i32)
+                        .unwrap()
+                        != record.biomes[index]
+                })
                 .count()
     }
 
@@ -646,7 +726,8 @@ mod tests {
             let mut structure_cells = 0;
             let mut structure_differences = 0;
             for index in 0..oracle::CELLS {
-                if vanilla.id(index) == plain.id(index) && vanilla.meta(index) == plain.meta(index) {
+                if vanilla.id(index) == plain.id(index) && vanilla.meta(index) == plain.meta(index)
+                {
                     continue;
                 }
                 let x = (index / (16 * 256)) as i32;
@@ -665,7 +746,10 @@ mod tests {
                     structure_differences += 1;
                 }
             }
-            assert!(structure_cells > 0, "Java pair contains no structure changes");
+            assert!(
+                structure_cells > 0,
+                "Java pair contains no structure changes"
+            );
             println!("structure-only differences {structure_differences} of {structure_cells}");
             assert_eq!(structure_differences, 0);
         }
@@ -716,7 +800,9 @@ mod tests {
             .filter(|slot| slot.strong_count() > 0)
             .count();
 
-        println!("cold {cold_ms:.2} ms, warm {warm_ms:.2} ms, adjacent {adjacent_ms:.2} ms, distant {distant_ms:.2} ms");
+        println!(
+            "cold {cold_ms:.2} ms, warm {warm_ms:.2} ms, adjacent {adjacent_ms:.2} ms, distant {distant_ms:.2} ms"
+        );
         println!("raw a {} slots, raw b {} slots", a.raw.len(), b.raw.len());
         println!("live slots after adjacent {adjacent_live}, after distant {distant_live}");
         assert_eq!(adjacent_live, 182, "live slots after adjacent");
@@ -754,8 +840,14 @@ mod tests {
             }
         }
         assert_eq!(shared, side * (side - 1));
-        assert_eq!(fingerprint(&left), fingerprint(&isolated_chunk(12345, -26, 49, true)));
-        assert_eq!(fingerprint(&right), fingerprint(&isolated_chunk(12345, -25, 49, true)));
+        assert_eq!(
+            fingerprint(&left),
+            fingerprint(&isolated_chunk(12345, -26, 49, true))
+        );
+        assert_eq!(
+            fingerprint(&right),
+            fingerprint(&isolated_chunk(12345, -25, 49, true))
+        );
         let old = Arc::downgrade(&a.raw[&(-26, 49)]);
         drop(b);
         a.reserve(200, 200);
@@ -768,7 +860,10 @@ mod tests {
         let mut worker = PopulationWorker::new(12345);
         worker.generate(-25, 49, false);
         let cached = worker.generate(-26, 49, true);
-        assert_eq!(fingerprint(&cached), fingerprint(&isolated_chunk(12345, -26, 49, true)));
+        assert_eq!(
+            fingerprint(&cached),
+            fingerprint(&isolated_chunk(12345, -26, 49, true))
+        );
         assert_eq!(
             worker.raw.len(),
             ((POPULATION_RADIUS + READ_RADIUS) * 2 + 1).pow(2) as usize
@@ -883,7 +978,14 @@ mod tests {
     #[test]
     fn structure_results_survive_worker_reuse_and_reversed_requests() {
         // Compare shared cache workers with independently generated chunks.
-        let jobs = [(-26, 49), (-25, 49), (49, -18), (49, -17), (-46, 59), (-45, 59)];
+        let jobs = [
+            (-26, 49),
+            (-25, 49),
+            (49, -18),
+            (49, -17),
+            (-46, 59),
+            (-45, 59),
+        ];
         let reference = jobs.map(|(x, z)| fingerprint(&isolated_chunk(12345, x, z, true)));
         for workers in [1, 2, 4, 8] {
             let cache = TerrainCache::new(12345);
@@ -1010,8 +1112,12 @@ mod tests {
                     }
                 }
                 if structures {
-                    columns.structure_starts.prepare_window(seed, &columns.terrain, x, z, 6);
-                    columns.structure_starts.prepare_window(seed, &columns.terrain, x + 1, z, 6);
+                    columns
+                        .structure_starts
+                        .prepare_window(seed, &columns.terrain, x, z, 6);
+                    columns
+                        .structure_starts
+                        .prepare_window(seed, &columns.terrain, x + 1, z, 6);
                 }
                 for wx in x - 4..=x + 5 {
                     for wz in z - 4..=z + 4 {
@@ -1021,7 +1127,10 @@ mod tests {
                 total_shared += start.elapsed();
 
                 for (pos, chunk) in targets.iter().zip(&expected) {
-                    assert!(fingerprint(chunk) == fingerprint(&columns.chunks[pos]), "mismatch structures={structures} seed={seed} target={pos:?}");
+                    assert!(
+                        fingerprint(chunk) == fingerprint(&columns.chunks[pos]),
+                        "mismatch structures={structures} seed={seed} target={pos:?}"
+                    );
                     compared += 1;
                 }
             }

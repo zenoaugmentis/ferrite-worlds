@@ -125,13 +125,27 @@ pub fn generate_ores(
     mut set: impl FnMut(i32, i32, i32, u16),
 ) {
     let mut stone = |x, y, z| (0..256).contains(&y) && is_stone(x, y, z);
-    ore1(random, 20, DIRT, 32, 0, 256, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 10, GRAVEL, 32, 0, 256, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 20, COAL, 16, 0, 128, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 20, IRON, 8, 0, 64, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 2, GOLD, 8, 0, 32, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 8, REDSTONE, 7, 0, 16, origin_x, origin_z, &mut stone, &mut set);
-    ore1(random, 1, DIAMOND, 7, 0, 16, origin_x, origin_z, &mut stone, &mut set);
+    ore1(
+        random, 20, DIRT, 32, 0, 256, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 10, GRAVEL, 32, 0, 256, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 20, COAL, 16, 0, 128, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 20, IRON, 8, 0, 64, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 2, GOLD, 8, 0, 32, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 8, REDSTONE, 7, 0, 16, origin_x, origin_z, &mut stone, &mut set,
+    );
+    ore1(
+        random, 1, DIAMOND, 7, 0, 16, origin_x, origin_z, &mut stone, &mut set,
+    );
     // `genStandardOre2(1, lapis, 16, 16)`: two draws of 16 and no shift.
     let x = origin_x + random.next_int_below(16);
     let y = random.next_int_below(16) + random.next_int_below(16);

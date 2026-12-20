@@ -96,7 +96,9 @@ pub fn parse(data: &[u8], expected_seed: i64) -> Result<Dump<'_>, String> {
     }
     let record_bytes = input.u32()? as usize;
     if record_bytes != RECORD_BYTES {
-        return Err(format!("oracle record size {record_bytes}, expected {RECORD_BYTES}"));
+        return Err(format!(
+            "oracle record size {record_bytes}, expected {RECORD_BYTES}"
+        ));
     }
     if input.string()? != "default" {
         return Err("oracle generator is not default".into());
@@ -129,7 +131,9 @@ pub fn parse(data: &[u8], expected_seed: i64) -> Result<Dump<'_>, String> {
             && (i64::from(cz) - i64::from(origin.1) >= 0)
             && (i64::from(cz) - i64::from(origin.1) < i64::from(size.1));
         if !in_area {
-            return Err(format!("oracle chunk ({cx},{cz}) is outside the declared area"));
+            return Err(format!(
+                "oracle chunk ({cx},{cz}) is outside the declared area"
+            ));
         }
         if !seen.insert((cx, cz)) {
             return Err(format!("duplicate oracle chunk ({cx},{cz})"));
@@ -206,8 +210,11 @@ pub(super) fn append_items(row: &mut String, items: &[fastnbt::Value], include_d
     use fastnbt::Value;
     use std::fmt::Write;
     for entry in items {
-        let Value::Compound(item) = entry else { panic!() };
-        let (Value::Byte(slot), Value::Short(id), Value::Byte(count)) = (&item["Slot"], &item["id"], &item["Count"])
+        let Value::Compound(item) = entry else {
+            panic!()
+        };
+        let (Value::Byte(slot), Value::Short(id), Value::Byte(count)) =
+            (&item["Slot"], &item["id"], &item["Count"])
         else {
             panic!()
         };
@@ -225,7 +232,9 @@ pub(super) fn append_items(row: &mut String, items: &[fastnbt::Value], include_d
                 panic!()
             };
             for enchant in enchants {
-                let Value::Compound(e) = enchant else { panic!() };
+                let Value::Compound(e) = enchant else {
+                    panic!()
+                };
                 let (Value::Short(key), Value::Short(level)) = (&e["id"], &e["lvl"]) else {
                     panic!()
                 };
@@ -278,7 +287,9 @@ pub(super) fn villagers(chunk: &crate::world::Chunk, cx: i32, cz: i32) -> Vec<St
         if t["id"] != Value::String("Villager".into()) {
             continue;
         }
-        let Value::List(pos) = &t["Pos"] else { panic!() };
+        let Value::List(pos) = &t["Pos"] else {
+            panic!()
+        };
         let [Value::Double(x), Value::Double(y), Value::Double(z)] = pos.as_slice() else {
             panic!()
         };

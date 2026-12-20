@@ -10,13 +10,21 @@ use crate::world::random::JavaRandom;
 /// `MathHelper.floor_double_long`.
 fn floor_long(value: f64) -> i64 {
     let truncated = value as i64;
-    if value < truncated as f64 { truncated - 1 } else { truncated }
+    if value < truncated as f64 {
+        truncated - 1
+    } else {
+        truncated
+    }
 }
 
 /// `(int)value` rounded towards negative infinity, as vanilla's noise does it.
 fn floor_int(value: f64) -> i32 {
     let truncated = value as i32;
-    if value < f64::from(truncated) { truncated - 1 } else { truncated }
+    if value < f64::from(truncated) {
+        truncated - 1
+    } else {
+        truncated
+    }
 }
 
 /// A shuffled permutation of 0..256, doubled; the shuffle draws as vanilla's
@@ -34,11 +42,21 @@ fn permutation(random: &mut JavaRandom) -> [i32; 512] {
     table
 }
 
-const GRAD_X: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
-const GRAD_Y: [f64; 16] = [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
-const GRAD_Z: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0];
-const GRAD_2X: [f64; 16] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0];
-const GRAD_2Z: [f64; 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0];
+const GRAD_X: [f64; 16] = [
+    1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0,
+];
+const GRAD_Y: [f64; 16] = [
+    1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+];
+const GRAD_Z: [f64; 16] = [
+    0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+];
+const GRAD_2X: [f64; 16] = [
+    1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0,
+];
+const GRAD_2Z: [f64; 16] = [
+    0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+];
 
 fn lerp(t: f64, a: f64, b: f64) -> f64 {
     a + t * (b - a)
@@ -126,7 +144,11 @@ impl ImprovedNoise {
                     let aa = self.p(a) + zh;
                     let b = self.p(xh + 1);
                     let ba = self.p(b) + zh;
-                    let lower = lerp(u, grad2(self.p(aa), x, z), grad(self.p(ba), x - 1.0, 0.0, z));
+                    let lower = lerp(
+                        u,
+                        grad2(self.p(aa), x, z),
+                        grad(self.p(ba), x - 1.0, 0.0, z),
+                    );
                     let upper = lerp(
                         u,
                         grad(self.p(aa + 1), x, 0.0, z - 1.0),
@@ -166,8 +188,16 @@ impl ImprovedNoise {
                         let b = self.p(xh + 1) + yh;
                         let ba = self.p(b) + zh;
                         let bb = self.p(b + 1) + zh;
-                        l1 = lerp(u, grad(self.p(aa), x, y, z), grad(self.p(ba), x - 1.0, y, z));
-                        l2 = lerp(u, grad(self.p(ab), x, y - 1.0, z), grad(self.p(bb), x - 1.0, y - 1.0, z));
+                        l1 = lerp(
+                            u,
+                            grad(self.p(aa), x, y, z),
+                            grad(self.p(ba), x - 1.0, y, z),
+                        );
+                        l2 = lerp(
+                            u,
+                            grad(self.p(ab), x, y - 1.0, z),
+                            grad(self.p(bb), x - 1.0, y - 1.0, z),
+                        );
                         l3 = lerp(
                             u,
                             grad(self.p(aa + 1), x, y, z - 1.0),
@@ -230,7 +260,11 @@ impl OctaveNoise {
                 out,
                 (ox, oy, oz),
                 (width, height, depth),
-                (x_scale * amplitude, y_scale * amplitude, z_scale * amplitude),
+                (
+                    x_scale * amplitude,
+                    y_scale * amplitude,
+                    z_scale * amplitude,
+                ),
                 amplitude,
             );
             amplitude /= 2.0;
@@ -287,7 +321,11 @@ fn sqrt3() -> f64 {
 }
 
 fn simplex_floor(value: f64) -> i32 {
-    if value > 0.0 { value as i32 } else { value as i32 - 1 }
+    if value > 0.0 {
+        value as i32
+    } else {
+        value as i32 - 1
+    }
 }
 
 fn dot(grad: [i32; 3], x: f64, y: f64) -> f64 {
@@ -412,7 +450,14 @@ impl PerlinNoise {
         (x_scale, z_scale): (f64, f64),
         lacunarity: f64,
     ) {
-        self.grid_with(out, (x, z), (width, depth), (x_scale, z_scale), lacunarity, 0.5);
+        self.grid_with(
+            out,
+            (x, z),
+            (width, depth),
+            (x_scale, z_scale),
+            lacunarity,
+            0.5,
+        );
     }
 
     /// `func_151600_a`.
@@ -434,7 +479,10 @@ impl PerlinNoise {
                 out,
                 (x, z),
                 (width, depth),
-                (x_scale * frequency * amplitude, z_scale * frequency * amplitude),
+                (
+                    x_scale * frequency * amplitude,
+                    z_scale * frequency * amplitude,
+                ),
                 0.55 / amplitude,
             );
             frequency *= lacunarity;

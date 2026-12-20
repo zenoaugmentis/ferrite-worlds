@@ -90,7 +90,10 @@ impl Columns {
                 chunk
             }
         };
-        chunk.block(x & 15, y, z & 15).map(|sample| (sample.id, sample.meta)).unwrap_or((0, 0))
+        chunk
+            .block(x & 15, y, z & 15)
+            .map(|sample| (sample.id, sample.meta))
+            .unwrap_or((0, 0))
     }
 
     pub fn set(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) {
@@ -183,7 +186,10 @@ impl Columns {
         fields: [(&str, fastnbt::Value); N],
     ) {
         use fastnbt::Value;
-        let chunk = self.chunks.get_mut(&(x >> 4, z >> 4)).expect("set loads the chunk");
+        let chunk = self
+            .chunks
+            .get_mut(&(x >> 4, z >> 4))
+            .expect("set loads the chunk");
         chunk.remove_tile_entity(x & 15, y, z & 15);
         let Some(Value::List(tiles)) = chunk.level_rest.get_mut("TileEntities") else {
             unreachable!("generated chunks initialize TileEntities")
@@ -195,7 +201,10 @@ impl Columns {
             ("z", Value::Int(z)),
         ];
         tiles.push(Value::Compound(
-            base.into_iter().chain(fields).map(|(k, v)| (k.into(), v)).collect(),
+            base.into_iter()
+                .chain(fields)
+                .map(|(k, v)| (k.into(), v))
+                .collect(),
         ));
     }
 
@@ -364,7 +373,14 @@ fn opaque_cube(id: u16) -> bool {
 }
 
 /// Places one lake. `liquid` is still water (9) or still lava (11).
-pub fn lake(columns: &mut Columns, random: &mut JavaRandom, mut x: i32, mut y: i32, mut z: i32, liquid: u16) -> bool {
+pub fn lake(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    mut x: i32,
+    mut y: i32,
+    mut z: i32,
+    liquid: u16,
+) -> bool {
     x -= 8;
     z -= 8;
     while y > 5 && is_air(columns.block(x, y, z).0) {

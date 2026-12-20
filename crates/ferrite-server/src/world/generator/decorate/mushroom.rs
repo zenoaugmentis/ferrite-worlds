@@ -3,7 +3,7 @@
 //! The stem is a single column of mushroom blocks (metadata 10); the cap is a
 //! disc of mushroom blocks whose metadata encodes which of the four sides
 //! face outward, matching Java 1.7.10.
-use super::{Columns, JavaRandom, GRASS, DIRT, air_or_leaves};
+use super::{Columns, DIRT, GRASS, JavaRandom, air_or_leaves};
 
 /// `WorldGenBigMushroom.generate`. `kind` is 0 (brown) or 1 (red); the block
 /// id is `99 + kind`.
@@ -47,7 +47,11 @@ pub(super) fn grow(c: &mut Columns, r: &mut JavaRandom, x: i32, y: i32, z: i32) 
             for dz in -radius..=radius {
                 let mut meta = 5i32
                     + if dx.abs() == radius { dx.signum() } else { 0 }
-                    + if dz.abs() == radius { 3 * dz.signum() } else { 0 };
+                    + if dz.abs() == radius {
+                        3 * dz.signum()
+                    } else {
+                        0
+                    };
                 if kind == 0 || level < top {
                     if dx.abs() == radius && dz.abs() == radius {
                         continue;

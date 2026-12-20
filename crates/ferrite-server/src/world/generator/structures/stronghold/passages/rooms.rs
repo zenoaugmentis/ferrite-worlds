@@ -1,5 +1,5 @@
-use super::{Piece, Columns, JavaRandom, Bounds, set_block};
 use super::super::portal::masonry;
+use super::{Bounds, Columns, JavaRandom, Piece, set_block};
 
 pub(super) fn decorate(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds) {
     match p.id {
@@ -98,36 +98,9 @@ pub(super) fn decorate(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Boun
             fill(&p, c, &clip, [5, 1, 5, 7, 3, 5], 101);
             let door_meta = [3, 0, 3, 2][p.orientation as usize];
             for z in [2, 8] {
-                set_block(
-                    &p,
-                    c,
-                    &clip,
-                    4,
-                    3,
-                    z,
-                    101,
-                    0,
-                );
-                set_block(
-                    &p,
-                    c,
-                    &clip,
-                    4,
-                    1,
-                    z,
-                    71,
-                    door_meta,
-                );
-                set_block(
-                    &p,
-                    c,
-                    &clip,
-                    4,
-                    2,
-                    z,
-                    71,
-                    door_meta + 8,
-                );
+                set_block(&p, c, &clip, 4, 3, z, 101, 0);
+                set_block(&p, c, &clip, 4, 1, z, 71, door_meta);
+                set_block(&p, c, &clip, 4, 2, z, 71, door_meta + 8);
             }
         }
         _ => {}

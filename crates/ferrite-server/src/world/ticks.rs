@@ -314,5 +314,4 @@ mod tests {
         let mut lcg = UpdateLcg::new(-1_000_000_000);
         assert!(lcg.step() < 0);
     }
-
 }

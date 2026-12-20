@@ -297,7 +297,7 @@ pub struct Game {
     players: HashMap<SessionId, Player>,
     /// How many players' views hold each chunk.
     viewers: HashMap<(i32, i32), u32>,
-    light_halo: HashSet<(i32,i32)>,
+    light_halo: HashSet<(i32, i32)>,
     tick: u64,
     metrics: Option<SessionMetrics>,
 }
@@ -2114,7 +2114,10 @@ mod tests {
                         ("xPos".into(), Value::Int(x)),
                         ("zPos".into(), Value::Int(z)),
                         ("TerrainPopulated".into(), Value::Byte(1)),
-                        ("LightPopulated".into(), Value::Byte(i8::from(initial_light))),
+                        (
+                            "LightPopulated".into(),
+                            Value::Byte(i8::from(initial_light)),
+                        ),
                         ("Sections".into(), Value::List(vec![section])),
                     ])),
                 )]))
@@ -2334,8 +2337,7 @@ mod tests {
 
         // Light the centre chunk, then clear the light engine's `modified`
         // so only the `lit` flag change remains to be saved.
-        game.light
-            .populate(&mut Loaded(&mut game.loader), 0, 0);
+        game.light.populate(&mut Loaded(&mut game.loader), 0, 0);
         game.light.modified.clear();
         // A world tick drains `light.lit` into `dirty`.
         game.tick_world();

@@ -1,7 +1,5 @@
 //! Dark oak (D12) trees: the 2x2 trunk with a bent top and a wide crown.
-use super::{
-    air_or_leaves, can_replace, Columns, JavaRandom, DIRT, GRASS, LEAVES2, LOG2,
-};
+use super::{Columns, DIRT, GRASS, JavaRandom, LEAVES2, LOG2, air_or_leaves, can_replace};
 
 /// `WorldGenBigTree`-style dark oak. A 2x2 trunk grows to a random height,
 /// bends near the top, and carries a wide crown of dark-oak leaves.

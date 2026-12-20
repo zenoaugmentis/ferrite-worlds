@@ -1,6 +1,6 @@
 //! Abandoned mine layout. Each accepted piece grows its children before
 //! its siblings are considered. Collisions and RNG draws depend on this order.
-use super::{is_liquid, start_random, Bounds, Columns, JavaRandom};
+use super::{Bounds, Columns, JavaRandom, is_liquid, start_random};
 use crate::world::blocks;
 
 pub(super) fn candidate(seed: i64, factors: [i64; 2], x: i32, z: i32) -> Option<JavaRandom> {
@@ -554,7 +554,7 @@ impl View<'_> {
     // Loot affects the shared population RNG even when the cart lies outside
     // this square. Only valid rail positions consume inventory draws.
     fn cart(&mut self, r: &mut JavaRandom, [x, y, z]: [i32; 3], rotated: u8) {
-        use super::super::dungeons::{enchant_book, roll_inventory, LootEntry};
+        use super::super::dungeons::{LootEntry, enchant_book, roll_inventory};
         use fastnbt::Value;
         use md5::{Digest, Md5};
         let book = enchant_book(r);
@@ -627,7 +627,7 @@ impl View<'_> {
 mod tests {
     use super::*;
     fn carts(chunk: &crate::world::Chunk, cx: i32, cz: i32) -> Vec<(String, i64, i64)> {
-        use crate::world::{generator::oracle, Chunk, Dimension};
+        use crate::world::{Chunk, Dimension, generator::oracle};
         use fastnbt::Value;
         use std::fmt::Write;
         let saved = Chunk::decode(&chunk.encode().unwrap(), Dimension::Overworld, cx, cz).unwrap();
@@ -687,9 +687,11 @@ mod tests {
             Bounds::new(-1534, 14, -1038, -1523, 23, -1030)
         );
         for (i, part) in mine.parts.iter().enumerate() {
-            assert!(mine.parts[..i]
-                .iter()
-                .all(|other| !other.bounds.intersects(part.bounds)));
+            assert!(
+                mine.parts[..i]
+                    .iter()
+                    .all(|other| !other.bounds.intersects(part.bounds))
+            );
         }
     }
 

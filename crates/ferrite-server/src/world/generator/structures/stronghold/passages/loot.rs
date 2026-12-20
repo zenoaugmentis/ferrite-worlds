@@ -1,7 +1,13 @@
-use super::{Piece, Columns, Bounds, JavaRandom, transform};
-use crate::world::generator::dungeons::{LootEntry, enchant_book, chest_facing, roll_inventory};
+use super::{Bounds, Columns, JavaRandom, Piece, transform};
+use crate::world::generator::dungeons::{LootEntry, chest_facing, enchant_book, roll_inventory};
 
-pub(super) fn chest(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds, [u, v, w]: [i32; 3]) {
+pub(super) fn chest(
+    p: Piece,
+    c: &mut Columns,
+    r: &mut JavaRandom,
+    clip: Bounds,
+    [u, v, w]: [i32; 3],
+) {
     let (x, z) = transform(&p, u, w);
     let y = p.bounds.min_y + v;
     if p.id == "SHCC" && !clip.contains(x, y, z) {

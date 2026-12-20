@@ -209,12 +209,7 @@ fn run(options: Options) -> io::Result<()> {
     // D12: only the default Overworld. Flat, large biomes and amplified
     // stay unread where the region has no chunk.
     let mut chunks = if level.generator_name == "default" {
-        ChunkLoader::with_generator(
-            world,
-            CHUNK_LOAD_CAPACITY,
-            options.io_threads,
-            level.seed,
-        )?
+        ChunkLoader::with_generator(world, CHUNK_LOAD_CAPACITY, options.io_threads, level.seed)?
     } else {
         ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?
     };

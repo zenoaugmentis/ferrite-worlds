@@ -5,18 +5,11 @@
 //! metadata. The crown is a cone whose radius grows from 0 at the top to a
 //! base of 3 (spruce) or 1 (pine) at the bottom of the foliage.
 
-use super::{air_or_leaves, can_replace, Columns, JavaRandom, DIRT, GRASS, LEAVES, LOG};
+use super::{Columns, DIRT, GRASS, JavaRandom, LEAVES, LOG, air_or_leaves, can_replace};
 
 /// `WorldGenMegaPineTree` / `WorldGenTaiga2` (the 2x2 spruce). `spruce` picks
 /// the crown depth: 13 for the spruce, 3 for the mega pine.
-pub(super) fn tree(
-    c: &mut Columns,
-    r: &mut JavaRandom,
-    x: i32,
-    y: i32,
-    z: i32,
-    spruce: bool,
-) {
+pub(super) fn tree(c: &mut Columns, r: &mut JavaRandom, x: i32, y: i32, z: i32, spruce: bool) {
     let height = 13 + r.next_int_below(3) + r.next_int_below(15);
     let top = y + height;
     if y < 2 || top >= 255 || !matches!(c.block(x, y - 1, z).0, GRASS | DIRT) {
@@ -55,7 +48,9 @@ pub(super) fn tree(
             for dz in -radius..=radius + 1 {
                 let a = dx - dx.clamp(0, 1);
                 let b = dz - dz.clamp(0, 1);
-                if a * a + b * b <= radius * radius && air_or_leaves(c.block(x + dx, level, z + dz).0) {
+                if a * a + b * b <= radius * radius
+                    && air_or_leaves(c.block(x + dx, level, z + dz).0)
+                {
                     c.set(x + dx, level, z + dz, LEAVES, 1);
                 }
             }

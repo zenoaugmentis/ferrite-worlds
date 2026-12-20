@@ -333,12 +333,20 @@ impl<'a> Planner<'a> {
             let (x, z, dir) = if road.orientation % 2 == 0 {
                 (
                     if side { b.max_x + 1 } else { b.min_x - 1 },
-                    if road.orientation == 0 { b.max_z - 2 } else { b.min_z },
+                    if road.orientation == 0 {
+                        b.max_z - 2
+                    } else {
+                        b.min_z
+                    },
                     if side { 3 } else { 1 },
                 )
             } else {
                 (
-                    if road.orientation == 1 { b.min_x } else { b.max_x - 2 },
+                    if road.orientation == 1 {
+                        b.min_x
+                    } else {
+                        b.max_x - 2
+                    },
                     if side { b.max_z + 1 } else { b.min_z - 1 },
                     if side { 0 } else { 2 },
                 )
@@ -355,7 +363,10 @@ mod tests {
 
     #[test]
     fn java_village_layouts() {
-        assert_eq!(compare(include_str!("../../../../data/villages-1.7.10.txt")), [11, 18]);
+        assert_eq!(
+            compare(include_str!("../../../../data/villages-1.7.10.txt")),
+            [11, 18]
+        );
         if let Some(path) = std::env::var_os("FERRITE_ORACLE_VILLAGES") {
             assert_eq!(compare(&std::fs::read_to_string(path).unwrap()), [110, 189]);
         }
@@ -393,7 +404,9 @@ mod tests {
                     let extra = match p.variant {
                         Variant::Standard => String::new(),
                         Variant::TerraceRoof(has) => format!(" {}", u8::from(has)),
-                        Variant::HutInterior { raised, table } => format!(" {} {table}", u8::from(raised)),
+                        Variant::HutInterior { raised, table } => {
+                            format!(" {} {table}", u8::from(raised))
+                        }
                         Variant::SmallField([a, b]) => format!(" {a} {b}"),
                         Variant::LargeField([a, b, c, d]) => format!(" {a} {b} {c} {d}"),
                     };

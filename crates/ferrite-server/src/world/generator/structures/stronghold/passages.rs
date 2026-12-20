@@ -1,12 +1,12 @@
+use super::super::{Columns, JavaRandom, mine};
 use super::portal::{set_block, transform};
 use super::{Bounds, Piece};
-use super::super::{Columns, JavaRandom, mine};
 
-mod door;
-mod rooms;
 mod cross;
-mod loot;
+mod door;
 mod library;
+mod loot;
+mod rooms;
 pub(super) fn place(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds) -> bool {
     if mine::wet(c, p.bounds, clip) {
         return false;
@@ -33,11 +33,7 @@ pub(super) fn place(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds)
                 let edge = x == 0 || x == right || y == 0 || y == top;
 
                 let (id, m) = if p.id == "SHFC" {
-                    if edge {
-                        (98, 0)
-                    } else {
-                        (0, 0)
-                    }
+                    if edge { (98, 0) } else { (0, 0) }
                 } else {
                     let (a, d) = transform(&p, x, z);
                     if !clip.contains(a, b.min_y + y, d) || c.block(a, b.min_y + y, d).0 == 0 {
@@ -87,7 +83,33 @@ pub(super) fn place(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds)
         rooms::decorate(p, c, r, clip);
         return true;
     }
-    let mut put = |x,y,z,id| {if id!=50 {set_block(&p,c,&clip,x,y,z,id,0);return;}let (wx,wz)=transform(&p,x,z);let wy=b.min_y+y;if !clip.contains(wx,wy,wz){return;}for (dx,dy,dz,meta) in [(-1,0,0,1),(1,0,0,2),(0,0,-1,3),(0,0,1,4),(0,-1,0,5)]{let support=c.block(wx+dx,wy+dy,wz+dz).0;if crate::world::generator::lakes::is_solid(support)&& !matches!(support,50|64|71|77|101){c.set(wx,wy,wz,50,meta);return;}}c.set(wx,wy,wz,0,0);};
+    let mut put = |x, y, z, id| {
+        if id != 50 {
+            set_block(&p, c, &clip, x, y, z, id, 0);
+            return;
+        }
+        let (wx, wz) = transform(&p, x, z);
+        let wy = b.min_y + y;
+        if !clip.contains(wx, wy, wz) {
+            return;
+        }
+        for (dx, dy, dz, meta) in [
+            (-1, 0, 0, 1),
+            (1, 0, 0, 2),
+            (0, 0, -1, 3),
+            (0, 0, 1, 4),
+            (0, -1, 0, 5),
+        ] {
+            let support = c.block(wx + dx, wy + dy, wz + dz).0;
+            if crate::world::generator::lakes::is_solid(support)
+                && !matches!(support, 50 | 64 | 71 | 77 | 101)
+            {
+                c.set(wx, wy, wz, 50, meta);
+                return;
+            }
+        }
+        c.set(wx, wy, wz, 0, 0);
+    };
 
     if p.id == "SHLT" {
         for y in 1..=3 {

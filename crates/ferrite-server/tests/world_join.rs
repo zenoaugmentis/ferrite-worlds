@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use common::{PlayReader, Server, handshake, login_start, temp_world_dir};
 use fastnbt::{ByteArray, Value};
-use ferrite_protocol::{PayloadReader, encode_frame};
 use ferrite_protocol::packets::{LOGIN_SUCCESS_ID, NextState};
 use ferrite_protocol::play::{
     JOIN_GAME_ID, MAP_CHUNK_BULK_ID, PLAYER_POSITION_AND_LOOK_ID, SPAWN_POSITION_ID,
 };
+use ferrite_protocol::{PayloadReader, encode_frame};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
@@ -443,10 +443,7 @@ fn empty_world_view_ten() {
             let started = Instant::now();
             server.command("save-all");
             server.expect_log("Saved the world");
-            println!(
-                "save-all during generation: {:?}",
-                started.elapsed()
-            );
+            println!("save-all during generation: {:?}", started.elapsed());
         }
         let mut reader = &bulk.payload[..];
         let count = i16::from_be_bytes([reader[0], reader[1]]) as usize;
@@ -464,7 +461,11 @@ fn empty_world_view_ten() {
         assert!(received.contains(&(x, z)), "missing corner ({x}, {z})");
     }
     // Stationary: every received chunk lies within the view square.
-    assert!(received.iter().all(|&(x, z)| x.abs() <= VIEW && z.abs() <= VIEW));
+    assert!(
+        received
+            .iter()
+            .all(|&(x, z)| x.abs() <= VIEW && z.abs() <= VIEW)
+    );
 }
 #[ignore]
 #[test]

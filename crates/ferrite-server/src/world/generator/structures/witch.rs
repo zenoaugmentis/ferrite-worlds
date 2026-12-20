@@ -11,7 +11,11 @@ pub(super) fn spawn(c: &mut Columns, x: i32, y: i32, z: i32) {
     let mut uuid = Md5::digest(name.as_bytes());
     uuid[6] = uuid[6] & 0x0f | 0x30;
     uuid[8] = uuid[8] & 0x3f | 0x80;
-    let pos = [Value::Double(f64::from(x)+0.5), Value::Double(f64::from(y)), Value::Double(f64::from(z)+0.5)];
+    let pos = [
+        Value::Double(f64::from(x) + 0.5),
+        Value::Double(f64::from(y)),
+        Value::Double(f64::from(z) + 0.5),
+    ];
     let equipment = Value::List(vec![Value::Compound(Default::default()); 5]);
     let drop_chances = Value::List(vec![Value::Float(0.085); 5]);
     let witch = Value::Compound(std::collections::HashMap::from([
@@ -55,7 +59,10 @@ pub(super) fn spawn(c: &mut Columns, x: i32, y: i32, z: i32) {
                     ("Base".into(), Value::Double(26.0)),
                 ])),
                 Value::Compound(std::collections::HashMap::from([
-                    ("Name".into(), Value::String("generic.knockbackResistance".into())),
+                    (
+                        "Name".into(),
+                        Value::String("generic.knockbackResistance".into()),
+                    ),
                     ("Base".into(), Value::Double(0.0)),
                 ])),
                 Value::Compound(std::collections::HashMap::from([

@@ -21,9 +21,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if args.next().is_some()
         || radius < 0
-        || [cx, cz]
-            .iter()
-            .any(|&v| i64::from(v) - i64::from(radius) < -1_875_000 || i64::from(v) + i64::from(radius) >= 1_875_000)
+        || [cx, cz].iter().any(|&v| {
+            i64::from(v) - i64::from(radius) < -1_875_000
+                || i64::from(v) + i64::from(radius) >= 1_875_000
+        })
     {
         return Err(usage().into());
     }
@@ -39,7 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if villages_only {
                 if let Some(plan) = locator.village_plan(x, z).filter(|v| v.valid()) {
                     let well = plan.pieces[0].bounds;
-                    println!("{x},{z},{},{},{}", well.min_x, well.min_z, plan.pieces.len());
+                    println!(
+                        "{x},{z},{},{},{}",
+                        well.min_x,
+                        well.min_z,
+                        plan.pieces.len()
+                    );
                 }
                 continue;
             }

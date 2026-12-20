@@ -86,7 +86,10 @@ impl Terrain {
     /// `provideChunk` without structures (they place no blocks here).
     pub fn provide(&self, cx: i32, cz: i32) -> RawChunk {
         let mut random = JavaRandom::new(0);
-        random.set_seed(i64::from(cx).wrapping_mul(341_873_128_712) + i64::from(cz).wrapping_mul(132_897_987_541));
+        random.set_seed(
+            i64::from(cx).wrapping_mul(341_873_128_712)
+                + i64::from(cz).wrapping_mul(132_897_987_541),
+        );
         let mut blocks = vec![0u16; 65536];
         let mut meta = vec![0u8; 65536];
         self.shape(cx, cz, &mut blocks);
@@ -142,7 +145,8 @@ impl Terrain {
                         let da = (v10 - v00) * step_x;
                         let db = (v11 - v01) * step_x;
                         for dx in 0..4 {
-                            let mut index = ((dx + x * 4) << 12 | (z * 4) << 8 | (y * 8 + dy)) as isize;
+                            let mut index =
+                                ((dx + x * 4) << 12 | (z * 4) << 8 | (y * 8 + dy)) as isize;
                             index -= 256;
                             let step_z = 0.25;
                             let dd = (b - a) * step_z;
@@ -177,15 +181,26 @@ impl Terrain {
         let mut selector = Vec::new();
         let mut low = Vec::new();
         let mut high = Vec::new();
-        self.depth.generate_2d(&mut depth, (x, z), (5, 5), (200.0, 200.0));
+        self.depth
+            .generate_2d(&mut depth, (x, z), (5, 5), (200.0, 200.0));
         self.selector.generate(
             &mut selector,
             (x, y, z),
             (5, 33, 5),
-            (8.555_150_000_000_001, 4.277_575_000_000_001, 8.555_150_000_000_001),
+            (
+                8.555_150_000_000_001,
+                4.277_575_000_000_001,
+                8.555_150_000_000_001,
+            ),
         );
-        self.low.generate(&mut low, (x, y, z), (5, 33, 5), (684.412, 684.412, 684.412));
-        self.high.generate(&mut high, (x, y, z), (5, 33, 5), (684.412, 684.412, 684.412));
+        self.low
+            .generate(&mut low, (x, y, z), (5, 33, 5), (684.412, 684.412, 684.412));
+        self.high.generate(
+            &mut high,
+            (x, y, z),
+            (5, 33, 5),
+            (684.412, 684.412, 684.412),
+        );
         let mut field = vec![0.0; 825];
         let mut index = 0;
         let mut depth_index = 0;
@@ -202,7 +217,8 @@ impl Terrain {
                         );
                         let min = biome.min_height;
                         let max = biome.max_height;
-                        let mut weight = self.parabolic[(dx + 2 + (dz + 2) * 5) as usize] / (min + 2.0);
+                        let mut weight =
+                            self.parabolic[(dx + 2 + (dz + 2) * 5) as usize] / (min + 2.0);
                         if biome.min_height > centre.min_height {
                             weight /= 2.0;
                         }
@@ -351,10 +367,22 @@ impl Terrain {
                 // `block == null || material != air`: an empty cell passes,
                 // so the loop stops at y 255 and no water or lily is ever
                 // placed here (the noise has no side effect).
-                column.biome_terrain(biome, random, blocks, meta, (biome.top, biome.top_meta, biome.filler));
+                column.biome_terrain(
+                    biome,
+                    random,
+                    blocks,
+                    meta,
+                    (biome.top, biome.top_meta, biome.filler),
+                );
             }
             Kind::Mesa => self.mesa.terrain(biome, &column, random, blocks, meta),
-            _ => column.biome_terrain(biome, random, blocks, meta, (biome.top, biome.top_meta, biome.filler)),
+            _ => column.biome_terrain(
+                biome,
+                random,
+                blocks,
+                meta,
+                (biome.top, biome.top_meta, biome.filler),
+            ),
         }
     }
 }
@@ -380,7 +408,11 @@ struct Tops {
 
 impl Tops {
     fn set(&mut self, biome: &Biome, top: u16) {
-        match self.last.iter_mut().find(|(object, _)| *object == biome.object) {
+        match self
+            .last
+            .iter_mut()
+            .find(|(object, _)| *object == biome.object)
+        {
             Some(slot) => slot.1 = top,
             None => self.last.push((biome.object, top)),
         }
@@ -544,12 +576,23 @@ impl Mesa {
 
     /// `func_150618_d` (vanilla passes x twice to the noise).
     fn band(&self, x: i32, y: i32) -> u8 {
-        let offset = java_round(self.band_noise.value(f64::from(x) / 512.0, f64::from(x) / 512.0) * 2.0) as i32;
+        let offset = java_round(
+            self.band_noise
+                .value(f64::from(x) / 512.0, f64::from(x) / 512.0)
+                * 2.0,
+        ) as i32;
         self.bands[(y + offset + 64).rem_euclid(64) as usize]
     }
 
     /// `BiomeGenMesa.genTerrainBlocks`.
-    fn terrain(&self, biome: &Biome, column: &Column, random: &mut JavaRandom, blocks: &mut [u16], meta: &mut [u8]) {
+    fn terrain(
+        &self,
+        biome: &Biome,
+        column: &Column,
+        random: &mut JavaRandom,
+        blocks: &mut [u16],
+        meta: &mut [u8],
+    ) {
         let (x, z, noise) = (column.x, column.z, column.noise);
         let bryce = biome.variant & 2 != 0;
         let forest = biome.variant & 1 != 0;
@@ -557,9 +600,15 @@ impl Mesa {
         if bryce {
             let px = (x & -16) + (z & 15);
             let pz = (z & -16) + (x & 15);
-            let height = noise.abs().min(self.pillar_noise.value(f64::from(px) * 0.25, f64::from(pz) * 0.25));
+            let height = noise.abs().min(
+                self.pillar_noise
+                    .value(f64::from(px) * 0.25, f64::from(pz) * 0.25),
+            );
             if height > 0.0 {
-                let roof = self.pillar_roof.value(f64::from(px) * 0.001_953_125, f64::from(pz) * 0.001_953_125).abs();
+                let roof = self
+                    .pillar_roof
+                    .value(f64::from(px) * 0.001_953_125, f64::from(pz) * 0.001_953_125)
+                    .abs();
                 pillar = height * height * 2.5;
                 let limit = (roof * 50.0).ceil() + 14.0;
                 if pillar > limit {

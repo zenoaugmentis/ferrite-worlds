@@ -307,7 +307,10 @@ impl Builder<'_> {
         if id == 50 {
             meta = 0;
             for (dx, dz, side) in [(-1, 0, 1), (1, 0, 2), (0, -1, 3), (0, 1, 4), (0, 0, 5)] {
-                let b = self.columns.block(x + dx, y - i32::from(side == 5), z + dz).0;
+                let b = self
+                    .columns
+                    .block(x + dx, y - i32::from(side == 5), z + dz)
+                    .0;
                 if matches!(b, 1..=5 | 12 | 13 | 17 | 24 | 35 | 43 | 47 | 58 | 61) {
                     meta = side;
                     break;
@@ -331,7 +334,10 @@ impl Builder<'_> {
     fn step(&mut self, u: i32) {
         let p = self.piece;
         let (x, y, z) = (p.x(u, -1), p.y(0), p.z(u, -1));
-        if self.clip.contains(x, y, z) && self.columns.block(x, y, z).0 == 0 && self.columns.block(x, y - 1, z).0 != 0 {
+        if self.clip.contains(x, y, z)
+            && self.columns.block(x, y, z).0 == 0
+            && self.columns.block(x, y - 1, z).0 != 0
+        {
             self.put([u, 0, -1], 67, 3);
         }
     }
@@ -342,15 +348,18 @@ impl Builder<'_> {
             let start = if wing && z >= 5 { 2 } else { 0 };
             for x in start..width {
                 self.piece.clear_up(self.columns, self.clip, x, height, z);
-                self.piece.downfill(self.columns, self.clip, [x, -1, z], stone);
+                self.piece
+                    .downfill(self.columns, self.clip, [x, -1, z], stone);
             }
         }
     }
 
     // In a corner the east/west wall takes precedence.
     fn facing(&mut self, x: i32, y: i32, z: i32) -> u8 {
-        let mut solid =
-            |dx, dz| crate::world::blocks::info(self.columns.block(x + dx, y, z + dz).0).is_some_and(|b| b.opaque_cube);
+        let mut solid = |dx, dz| {
+            crate::world::blocks::info(self.columns.block(x + dx, y, z + dz).0)
+                .is_some_and(|b| b.opaque_cube)
+        };
         match (solid(-1, 0), solid(1, 0), solid(0, -1), solid(0, 1)) {
             (true, false, _, _) => 5,
             (false, true, _, _) => 4,

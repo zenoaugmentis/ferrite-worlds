@@ -1,4 +1,4 @@
-use super::{Piece, Columns, Bounds, JavaRandom, set_block, loot};
+use super::{Bounds, Columns, JavaRandom, Piece, loot, set_block};
 
 pub(super) fn place(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds) {
     let mut put = |x: i32, y: i32, z: i32, id: u16, meta: u8| {

@@ -105,7 +105,13 @@ fn check_temple(mode: oracle::Mode) {
                 diffs += 1;
             }
         }
-        let saved = Chunk::decode(&chunk.encode().unwrap(), Dimension::Overworld, rec.cx, rec.cz).unwrap();
+        let saved = Chunk::decode(
+            &chunk.encode().unwrap(),
+            Dimension::Overworld,
+            rec.cx,
+            rec.cz,
+        )
+        .unwrap();
         let Value::List(tiles) = &saved.level_rest["TileEntities"] else {
             panic!()
         };
@@ -131,7 +137,10 @@ fn check_temple(mode: oracle::Mode) {
         }
     }
     let expected = std::fs::read_to_string(format!("{path}.chests")).unwrap();
-    println!("{diffs} differences, {} containers, {traps} dispensers", chests.len());
+    println!(
+        "{diffs} differences, {} containers, {traps} dispensers",
+        chests.len()
+    );
     assert_eq!(traps, if mode == oracle::Mode::Jungle { 2 } else { 0 });
     assert_eq!(chests.len(), 4);
     assert_eq!(
@@ -171,7 +180,9 @@ fn jungle_temple_and_canopy_survive_reload() {
     for tile in tiles {
         let Value::Compound(tag) = tile else { panic!() };
         if tag["id"] == Value::String("Trap".into()) {
-            let Value::List(items) = &tag["Items"] else { panic!() };
+            let Value::List(items) = &tag["Items"] else {
+                panic!()
+            };
             let mut row = String::new();
             oracle::append_items(&mut row, items, true);
             arrows.push(row);

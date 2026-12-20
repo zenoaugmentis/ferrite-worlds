@@ -11,10 +11,10 @@ use super::biomes::{self, Biome, Decoration, Kind};
 use super::lakes::{Columns, is_air, is_solid};
 use super::ores;
 use crate::world::random::JavaRandom;
-mod mega;
-mod ground;
 mod dark;
+mod ground;
 mod ice;
+mod mega;
 mod mushroom;
 const STONE: u16 = 1;
 const GRASS: u16 = 2;
@@ -61,11 +61,19 @@ enum Tree {
 }
 
 /// Decorates one chunk. `biome` is the id at block `(origin + 16, origin + 16)`.
-pub fn decorate(columns: &mut Columns, random: &mut JavaRandom, origin_x: i32, origin_z: i32, biome: u8) {
+pub fn decorate(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    origin_x: i32,
+    origin_z: i32,
+    biome: u8,
+) {
     let biome = biomes::get(i32::from(biome));
     // A mutated forest decorates as its base biome (Java 1.7.10 behaviour).
     let biome = if biome.kind == Kind::ForestM {
-        biomes::get(i32::from(biome.base.expect("mutated forest names its base")))
+        biomes::get(i32::from(
+            biome.base.expect("mutated forest names its base"),
+        ))
     } else {
         biome
     };
@@ -177,12 +185,20 @@ pub fn decorate(columns: &mut Columns, random: &mut JavaRandom, origin_x: i32, o
 /// A mutated biome decorates with the base biome's `BiomeDecorator`.
 fn counts(biome: &Biome) -> Decoration {
     match biome.kind {
-        Kind::Mutated | Kind::ForestBirchM => biomes::get(i32::from(biome.base.expect("mutated biome names its base"))).decoration,
+        Kind::Mutated | Kind::ForestBirchM => {
+            biomes::get(i32::from(biome.base.expect("mutated biome names its base"))).decoration
+        }
         _ => biome.decoration,
     }
 }
 
-fn disks(columns: &mut Columns, random: &mut JavaRandom, origin_x: i32, origin_z: i32, counts: Decoration) {
+fn disks(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    origin_x: i32,
+    origin_z: i32,
+    counts: Decoration,
+) {
     // sandPerChunk2, then clay, then sandPerChunk (gravel in the sand shape).
     for _ in 0..counts.sand2 {
         let (x, z) = offset(random, origin_x, origin_z);
@@ -239,7 +255,14 @@ fn disk(
     }
 }
 
-fn trees(columns: &mut Columns, random: &mut JavaRandom, origin_x: i32, origin_z: i32, biome: &Biome, per_chunk: i32) {
+fn trees(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    origin_x: i32,
+    origin_z: i32,
+    biome: &Biome,
+    per_chunk: i32,
+) {
     let mut count = per_chunk;
     if random.next_int_below(10) == 0 {
         count += 1;
@@ -361,7 +384,8 @@ fn tree_line(c: &mut Columns, from: Point, to: Point, place: bool) -> Option<i32
     for step in 0..=steps {
         let [x, y, z]: Point = std::array::from_fn(|i| {
             let slope = f64::from(delta[i]) / f64::from(steps);
-            (f64::from(from[i]) + if place { 0.5 } else { 0.0 } + f64::from(step) * slope).floor() as i32
+            (f64::from(from[i]) + if place { 0.5 } else { 0.0 } + f64::from(step) * slope).floor()
+                as i32
         });
         if place {
             let dx = x.abs_diff(from[0]);
@@ -554,7 +578,8 @@ fn giant_jungle(c: &mut Columns, r: &mut JavaRandom, x: i32, y: i32, z: i32) {
 fn acacia(c: &mut Columns, r: &mut JavaRandom, x: i32, y: i32, z: i32) {
     const DIRECTIONS: [(i32, i32); 4] = [(0, 1), (-1, 0), (0, -1), (1, 0)];
     let height = 5 + r.next_int_below(3) + r.next_int_below(3);
-    if !tree_space(c, x, y, z, y + height, false) || !matches!(c.block(x, y - 1, z).0, GRASS | DIRT) {
+    if !tree_space(c, x, y, z, y + height, false) || !matches!(c.block(x, y - 1, z).0, GRASS | DIRT)
+    {
         return;
     }
     c.set(x, y - 1, z, DIRT, 0);
@@ -604,7 +629,8 @@ fn acacia_crown(c: &mut Columns, x: i32, y: i32, z: i32, radius: i32) {
             if air_or_leaves(c.block(x + dx, y, z + dz).0) {
                 c.set(x + dx, y, z + dz, LEAVES2, 0);
             }
-            let upper = (dx.abs() <= 1 && dz.abs() <= 1) || (radius == 3 && dx.abs() + dz.abs() == 2);
+            let upper =
+                (dx.abs() <= 1 && dz.abs() <= 1) || (radius == 3 && dx.abs() + dz.abs() == 2);
             if upper && air_or_leaves(c.block(x + dx, y + 1, z + dz).0) {
                 c.set(x + dx, y + 1, z + dz, LEAVES2, 0);
             }
@@ -679,7 +705,10 @@ fn broadleaf(c: &mut Columns, r: &mut JavaRandom, x: i32, mut y: i32, z: i32, tr
         let radius = width - (level - top) / 2;
         for dx in -radius..=radius {
             for dz in -radius..=radius {
-                if dx.abs() == radius && dz.abs() == radius && (r.next_int_below(2) == 0 || level == top) {
+                if dx.abs() == radius
+                    && dz.abs() == radius
+                    && (r.next_int_below(2) == 0 || level == top)
+                {
                     continue;
                 }
                 let id = c.block(x + dx, level, z + dz).0;
@@ -919,23 +948,63 @@ fn plants(
         if random.next_int_below(4) == 0 {
             let (x, z) = offset(random, origin_x, origin_z);
             let y = columns.height_of(x, z);
-            patch(columns, random, x, y, z, BROWN_MUSHROOM, 0, 64, Stay::Mushroom);
+            patch(
+                columns,
+                random,
+                x,
+                y,
+                z,
+                BROWN_MUSHROOM,
+                0,
+                64,
+                Stay::Mushroom,
+            );
         }
         if random.next_int_below(8) == 0 {
             let (x, z) = offset(random, origin_x, origin_z);
             let y = random.next_int_below(columns.height_of(x, z) * 2);
-            patch(columns, random, x, y, z, RED_MUSHROOM, 0, 64, Stay::Mushroom);
+            patch(
+                columns,
+                random,
+                x,
+                y,
+                z,
+                RED_MUSHROOM,
+                0,
+                64,
+                Stay::Mushroom,
+            );
         }
     }
     if random.next_int_below(4) == 0 {
         let (x, z) = offset(random, origin_x, origin_z);
         let y = random.next_int_below(columns.height_of(x, z) * 2);
-        patch(columns, random, x, y, z, BROWN_MUSHROOM, 0, 64, Stay::Mushroom);
+        patch(
+            columns,
+            random,
+            x,
+            y,
+            z,
+            BROWN_MUSHROOM,
+            0,
+            64,
+            Stay::Mushroom,
+        );
     }
     if random.next_int_below(8) == 0 {
         let (x, z) = offset(random, origin_x, origin_z);
         let y = random.next_int_below(columns.height_of(x, z) * 2);
-        patch(columns, random, x, y, z, RED_MUSHROOM, 0, 64, Stay::Mushroom);
+        patch(
+            columns,
+            random,
+            x,
+            y,
+            z,
+            RED_MUSHROOM,
+            0,
+            64,
+            Stay::Mushroom,
+        );
     }
     for _ in 0..counts.reeds {
         let (x, z) = offset(random, origin_x, origin_z);
@@ -977,7 +1046,13 @@ fn plants(
 
 /// Default flower name: two yellow, one red. Taiga's picker is not used for
 /// Taiga M, and hills does not override it.
-fn double_plants(columns: &mut Columns, random: &mut JavaRandom, ox: i32, oz: i32, meta: u8) -> bool {
+fn double_plants(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    ox: i32,
+    oz: i32,
+    meta: u8,
+) -> bool {
     let (x, z) = offset(random, ox, oz);
     let y = random.next_int_below(columns.height_of(x, z) + 32);
     let mut placed = false;
@@ -1071,7 +1146,15 @@ fn patch(
 }
 
 /// `WorldGenTallGrass` walks down through air and leaves, then 128 tries.
-fn tall_patch(columns: &mut Columns, random: &mut JavaRandom, x: i32, mut y: i32, z: i32, id: u16, meta: u8) {
+fn tall_patch(
+    columns: &mut Columns,
+    random: &mut JavaRandom,
+    x: i32,
+    mut y: i32,
+    z: i32,
+    id: u16,
+    meta: u8,
+) {
     while y > 0 && air_or_leaves(columns.block(x, y, z).0) {
         y -= 1;
     }
@@ -1219,7 +1302,8 @@ fn stays(columns: &mut Columns, x: i32, y: i32, z: i32, stay: Stay) -> bool {
         Stay::Plant => matches!(columns.block(x, y - 1, z).0, GRASS | DIRT | FARMLAND),
         Stay::Mushroom => {
             let (below, meta) = columns.block(x, y - 1, z);
-            below == 110 || (below == DIRT && meta == 2)
+            below == 110
+                || (below == DIRT && meta == 2)
                 || ((matches!(below, LEAVES | LEAVES2)
                     || crate::world::blocks::info(below).is_some_and(|info| info.opaque_cube))
                     && full_light(columns, x, y, z) < 13)
@@ -1278,13 +1362,19 @@ mod tests {
             }
             columns.set(x, 159, 8, GRASS, 0);
             let mut source = JavaRandom::new(i64::from(seed));
-            big_oak(&mut columns, JavaRandom::new(source.next_long()), [x, 160, 8], 0);
+            big_oak(
+                &mut columns,
+                JavaRandom::new(source.next_long()),
+                [x, 160, 8],
+                0,
+            );
             let mut hash = 0xcbf29ce484222325_u64;
             for xx in x - 8..x + 8 {
                 for zz in 0..16 {
                     for y in 160..180 {
                         let (id, meta) = columns.block(xx, y, zz);
-                        hash = (hash ^ (u64::from(id) * 16 + u64::from(meta))).wrapping_mul(0x100000001b3);
+                        hash = (hash ^ (u64::from(id) * 16 + u64::from(meta)))
+                            .wrapping_mul(0x100000001b3);
                     }
                 }
             }

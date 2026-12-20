@@ -1,6 +1,6 @@
 //! `WorldGenBoulder` (mossy cobble boulders) and `WorldGenPodzol` (podzol
 //! patches), the two ground decorations of the Mega Taiga biome.
-use super::{offset, Columns, JavaRandom, DIRT, GRASS, STONE};
+use super::{Columns, DIRT, GRASS, JavaRandom, STONE, offset};
 
 /// `WorldGenBoulder.generate`. A boulder is three overlapping blobs of mossy
 /// cobble (id 48, meta 0) dropped onto the surface, each blob offset from the

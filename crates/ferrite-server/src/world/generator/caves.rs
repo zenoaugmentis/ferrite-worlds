@@ -35,7 +35,11 @@ pub fn cos(value: f32) -> f32 {
 /// `MathHelper.floor_double`.
 pub fn floor(value: f64) -> i32 {
     let truncated = value as i32;
-    if value < f64::from(truncated) { truncated - 1 } else { truncated }
+    if value < f64::from(truncated) {
+        truncated - 1
+    } else {
+        truncated
+    }
 }
 
 const PI: f32 = std::f32::consts::PI;
@@ -88,7 +92,12 @@ impl Bounds {
                         if block == FLOWING_WATER || block == WATER {
                             return true;
                         }
-                        if y != self.y0 - 1 && x != self.x0 && x != self.x1 - 1 && z != self.z0 && z != self.z1 - 1 {
+                        if y != self.y0 - 1
+                            && x != self.x0
+                            && x != self.x1 - 1
+                            && z != self.z0
+                            && z != self.z1 - 1
+                        {
                             y = self.y0;
                         }
                     }
@@ -118,7 +127,12 @@ pub fn caves(seed: i64, cx: i32, cz: i32, blocks: &mut [u16], top_at: &impl Fn(i
             if random.next_int_below(4) == 0 {
                 let tunnel_seed = random.next_long();
                 let width = 1.0 + random.next_float() * 6.0;
-                let mut cave = Cave { cx, cz, blocks: &mut *blocks, top_at };
+                let mut cave = Cave {
+                    cx,
+                    cz,
+                    blocks: &mut *blocks,
+                    top_at,
+                };
                 cave.tunnel(tunnel_seed, (sx, sy, sz), width, 0.0, 0.0, -1, -1, 0.5);
                 branches += random.next_int_below(4);
             }
@@ -130,7 +144,12 @@ pub fn caves(seed: i64, cx: i32, cz: i32, blocks: &mut [u16], top_at: &impl Fn(i
                     width *= random.next_float() * random.next_float() * 3.0 + 1.0;
                 }
                 let tunnel_seed = random.next_long();
-                let mut cave = Cave { cx, cz, blocks: &mut *blocks, top_at };
+                let mut cave = Cave {
+                    cx,
+                    cz,
+                    blocks: &mut *blocks,
+                    top_at,
+                };
                 cave.tunnel(tunnel_seed, (sx, sy, sz), width, yaw, pitch, 0, 0, 1.0);
             }
         }
@@ -196,10 +215,28 @@ impl<F: Fn(i32, i32) -> u16> Cave<'_, F> {
             if !room && step == split && width > 1.0 && length > 0 {
                 let seed = random.next_long();
                 let w = random.next_float() * 0.5 + 0.5;
-                self.tunnel(seed, (x, y, z), w, yaw - PI / 2.0, pitch / 3.0, step, length, 1.0);
+                self.tunnel(
+                    seed,
+                    (x, y, z),
+                    w,
+                    yaw - PI / 2.0,
+                    pitch / 3.0,
+                    step,
+                    length,
+                    1.0,
+                );
                 let seed = random.next_long();
                 let w = random.next_float() * 0.5 + 0.5;
-                self.tunnel(seed, (x, y, z), w, yaw + PI / 2.0, pitch / 3.0, step, length, 1.0);
+                self.tunnel(
+                    seed,
+                    (x, y, z),
+                    w,
+                    yaw + PI / 2.0,
+                    pitch / 3.0,
+                    step,
+                    length,
+                    1.0,
+                );
                 return;
             }
             if room || random.next_int_below(4) != 0 {
@@ -250,7 +287,8 @@ impl<F: Fn(i32, i32) -> u16> Cave<'_, F> {
                                 } else {
                                     self.blocks[index] = 0;
                                     if grass && self.blocks[index - 1] == DIRT {
-                                        self.blocks[index - 1] = (self.top_at)(lx + self.cx * 16, lz + self.cz * 16);
+                                        self.blocks[index - 1] =
+                                            (self.top_at)(lx + self.cx * 16, lz + self.cz * 16);
                                     }
                                 }
                             }
@@ -278,7 +316,12 @@ pub fn ravines(seed: i64, cx: i32, cz: i32, blocks: &mut [u16], top_at: &impl Fn
         let pitch = (random.next_float() - 0.5) * 2.0 / 8.0;
         let width = (random.next_float() * 2.0 + random.next_float()) * 2.0;
         let ravine_seed = random.next_long();
-        let mut ravine = Ravine { cx, cz, blocks: &mut *blocks, top_at };
+        let mut ravine = Ravine {
+            cx,
+            cz,
+            blocks: &mut *blocks,
+            top_at,
+        };
         ravine.carve(ravine_seed, (sx, sy, sz), width, yaw, pitch, 0, 0, 3.0);
     });
 }
@@ -327,7 +370,8 @@ impl<F: Fn(i32, i32) -> u16> Ravine<'_, F> {
             *slot = factor * factor;
         }
         while step < length {
-            let mut horizontal = 1.5 + f64::from(sin(step as f32 * PI / length as f32) * width * 1.0);
+            let mut horizontal =
+                1.5 + f64::from(sin(step as f32 * PI / length as f32) * width * 1.0);
             let mut vertical = horizontal * stretch;
             horizontal *= f64::from(random.next_float()) * 0.25 + 0.75;
             vertical *= f64::from(random.next_float()) * 0.25 + 0.75;
@@ -368,7 +412,10 @@ impl<F: Fn(i32, i32) -> u16> Ravine<'_, F> {
                                     let mut ly = b.y1 - 1;
                                     while ly >= b.y0 {
                                         let fy = (f64::from(ly) + 0.5 - y) / vertical;
-                                        if (fx * fx + fz * fz) * f64::from(widths[ly as usize]) + fy * fy / 6.0 < 1.0 {
+                                        if (fx * fx + fz * fz) * f64::from(widths[ly as usize])
+                                            + fy * fy / 6.0
+                                            < 1.0
+                                        {
                                             let block = self.blocks[index];
                                             if block == GRASS {
                                                 grass = true;
@@ -379,8 +426,10 @@ impl<F: Fn(i32, i32) -> u16> Ravine<'_, F> {
                                                 } else {
                                                     self.blocks[index] = 0;
                                                     if grass && self.blocks[index - 1] == DIRT {
-                                                        self.blocks[index - 1] =
-                                                            (self.top_at)(lx + self.cx * 16, lz + self.cz * 16);
+                                                        self.blocks[index - 1] = (self.top_at)(
+                                                            lx + self.cx * 16,
+                                                            lz + self.cz * 16,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -409,9 +458,10 @@ mod tests {
     #[test]
     fn the_sine_table_is_java_8s() {
         // From Java 8: h = h * 31 + floatToRawIntBits(entry) over the table.
-        let hash = sin_table()
-            .iter()
-            .fold(0i64, |h, value| h.wrapping_mul(31).wrapping_add(i64::from(value.to_bits() as i32)));
+        let hash = sin_table().iter().fold(0i64, |h, value| {
+            h.wrapping_mul(31)
+                .wrapping_add(i64::from(value.to_bits() as i32))
+        });
         assert_eq!(hash, 9_167_626_833_669_154_782);
     }
 }

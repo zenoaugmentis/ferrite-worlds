@@ -1,6 +1,22 @@
-use super::{Piece, Columns, Bounds, JavaRandom, set_block, loot};
+use super::{Bounds, Columns, JavaRandom, Piece, loot, set_block};
 
-fn torch(p:Piece,c:&mut Columns,clip:Bounds,x:i32,y:i32,z:i32){let (wx,wz)=super::transform(&p,x,z);let wy=p.bounds.min_y+y;if !clip.contains(wx,wy,wz){return;}for (dx,dz,meta) in [(-1,0,1),(1,0,2),(0,-1,3),(0,1,4)]{let id=c.block(wx+dx,wy,wz+dz).0;if crate::world::generator::lakes::is_solid(id)&&!matches!(id,85|50|30|101|64|71|77){c.set(wx,wy,wz,50,meta);return;}}c.set(wx,wy,wz,50,5);}
+fn torch(p: Piece, c: &mut Columns, clip: Bounds, x: i32, y: i32, z: i32) {
+    let (wx, wz) = super::transform(&p, x, z);
+    let wy = p.bounds.min_y + y;
+    if !clip.contains(wx, wy, wz) {
+        return;
+    }
+    for (dx, dz, meta) in [(-1, 0, 1), (1, 0, 2), (0, -1, 3), (0, 1, 4)] {
+        let id = c.block(wx + dx, wy, wz + dz).0;
+        if crate::world::generator::lakes::is_solid(id)
+            && !matches!(id, 85 | 50 | 30 | 101 | 64 | 71 | 77)
+        {
+            c.set(wx, wy, wz, 50, meta);
+            return;
+        }
+    }
+    c.set(wx, wy, wz, 50, 5);
+}
 pub(super) fn place(p: Piece, c: &mut Columns, r: &mut JavaRandom, clip: Bounds) {
     let tall = p.bounds.max_y - p.bounds.min_y == 10;
 

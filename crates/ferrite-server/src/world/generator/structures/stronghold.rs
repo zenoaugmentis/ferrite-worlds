@@ -39,7 +39,10 @@ pub fn plan_start(seed: i64, multipliers: [i64; 2], cx: i32, cz: i32) -> StartSt
     let x = cx * 16 + 2;
     let z = cz * 16 + 2;
     let bounds = Bounds::new(x, 64, z, x + 4, 74, z + 4);
-    StartStairs { orientation, bounds }
+    StartStairs {
+        orientation,
+        bounds,
+    }
 }
 
 /// Parse the compact header-only fixture into one [`Start`] per `S` row.
@@ -64,15 +67,25 @@ pub fn parse(fixture: &str) -> Vec<Start> {
             continue;
         }
         let mut fields = line.split_whitespace();
-        assert_eq!(fields.next(), Some("S"), "expected 'S' header row: {line:?}");
+        assert_eq!(
+            fields.next(),
+            Some("S"),
+            "expected 'S' header row: {line:?}"
+        );
         let seed: i64 = fields.next().expect("seed").parse().expect("seed");
         let cx: i32 = fields.next().expect("cx").parse().expect("cx");
         let cz: i32 = fields.next().expect("cz").parse().expect("cz");
         let attempts: usize = fields.next().expect("attempts").parse().expect("attempts");
         let count: usize = fields.next().expect("count").parse().expect("count");
         let next_long: i64 = fields.next().expect("nextLong").parse().expect("nextLong");
-        assert!(fields.next().is_none(), "seed {seed} ({cx}, {cz}): trailing header fields");
-        assert!(attempts > 0, "seed {seed} ({cx}, {cz}): attempts must be > 0");
+        assert!(
+            fields.next().is_none(),
+            "seed {seed} ({cx}, {cz}): trailing header fields"
+        );
+        assert!(
+            attempts > 0,
+            "seed {seed} ({cx}, {cz}): attempts must be > 0"
+        );
         assert!(count > 0, "seed {seed} ({cx}, {cz}): count must be > 0");
         starts.push(Start {
             seed,
@@ -131,12 +144,12 @@ pub struct Piece {
     pub variant: i32,
 }
 
-pub(super) mod portal;
 mod exits;
+mod geometry;
 mod passages;
+pub(super) mod portal;
 #[cfg(test)]
 mod portal_test;
-mod geometry;
 
 /// The weighted piece list, in the order Java 1.7.10 draws from it.
 ///
@@ -192,7 +205,10 @@ pub fn plan(seed: i64, multipliers: [i64; 2], cx: i32, cz: i32) -> Plan {
                 if !(0..11).any(|i| available(i) && WEIGHTS[i].2.is_some()) {
                     continue;
                 }
-                let total = (0..11).filter(|&i| available(i)).map(|i| WEIGHTS[i].1).sum();
+                let total = (0..11)
+                    .filter(|&i| available(i))
+                    .map(|i| WEIGHTS[i].1)
+                    .sum();
                 let mut pick = None;
                 if depth == 1 {
                     pick = geometry::make("SH5C", depth, exit, &pieces, &mut rng);
@@ -220,7 +236,9 @@ pub fn plan(seed: i64, multipliers: [i64; 2], cx: i32, cz: i32) -> Plan {
                         }
                     }
                 }
-                if let Some(p) = pick.or_else(|| geometry::make("SHFC", depth, exit, &pieces, &mut rng)) {
+                if let Some(p) =
+                    pick.or_else(|| geometry::make("SHFC", depth, exit, &pieces, &mut rng))
+                {
                     pieces.push(p);
                     pending.push(p);
                 }

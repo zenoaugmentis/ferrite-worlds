@@ -144,7 +144,13 @@ impl Component {
         }
         for x in [0, end] {
             for z in [0, 4] {
-                self.fill(c, clip, [x, 1, z], [x, 3, z], if terrace { stone } else { logs });
+                self.fill(
+                    c,
+                    clip,
+                    [x, 1, z],
+                    [x, 3, z],
+                    if terrace { stone } else { logs },
+                );
             }
             self.fill(c, clip, [x, 1, 1], [x, 3, 3], boards);
             self.set(c, clip, [x, 2, 2], (102, 0));
@@ -222,7 +228,14 @@ impl Component {
         }
     }
 
-    fn field(&self, c: &mut Columns, clip: Bounds, rng: &mut JavaRandom, desert: bool, crops: &[u8]) {
+    fn field(
+        &self,
+        c: &mut Columns,
+        clip: Bounds,
+        rng: &mut JavaRandom,
+        desert: bool,
+        crops: &[u8],
+    ) {
         let width = crops.len() as i32 * 3 + 1;
         self.fill(c, clip, [0, 1, 0], [width - 1, 4, 8], (0, 0));
         for z in 0..9 {
@@ -402,7 +415,11 @@ mod tests {
         let mut expected_villagers: Vec<_> = expected_villagers.lines().collect();
         expected_villagers.sort();
         villagers.sort();
-        println!("villagers: {} (expected {})", villagers.len(), expected_villagers.len());
+        println!(
+            "villagers: {} (expected {})",
+            villagers.len(),
+            expected_villagers.len()
+        );
         assert_eq!(villagers, expected_villagers);
         assert_eq!(trace, std::fs::read(format!("{path}.rng")).unwrap());
         assert_eq!(diffs, 0);

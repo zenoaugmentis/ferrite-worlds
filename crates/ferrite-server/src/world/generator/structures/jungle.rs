@@ -47,7 +47,8 @@ impl Temple<'_> {
         }
     }
     fn clear(&mut self, [x, y, z, a, b, c]: [i32; 6]) {
-        self.piece.fill(self.columns, self.clip, [x, y, z], [a, b, c], (0, 0));
+        self.piece
+            .fill(self.columns, self.clip, [x, y, z], [a, b, c], (0, 0));
     }
     fn stair(&mut self, pos: [i32; 3], dir: u8) {
         self.put(pos, 67, self.piece.stairs_meta(dir));
@@ -222,7 +223,9 @@ impl Temple<'_> {
 
     fn chest(&mut self, pos: [i32; 3], placed: &mut bool) {
         if !*placed {
-            *placed = self.piece.temple_chest(self.columns, self.clip, self.rng, pos);
+            *placed = self
+                .piece
+                .temple_chest(self.columns, self.clip, self.rng, pos);
         }
     }
 

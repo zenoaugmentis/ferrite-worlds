@@ -1,4 +1,4 @@
-use super::{offset, Columns, JavaRandom};
+use super::{Columns, JavaRandom, offset};
 
 pub(super) fn decorate(c: &mut Columns, r: &mut JavaRandom, ox: i32, oz: i32) {
     for attempt in 0..5 {
@@ -68,9 +68,7 @@ fn spike(c: &mut Columns, r: &mut JavaRandom, x: i32, mut y: i32, z: i32) {
             } else {
                 50
             };
-            while yy > 50
-                && matches!(c.block(x + dx, yy, z + dz).0, 0 | 3 | 80 | 79 | 174)
-            {
+            while yy > 50 && matches!(c.block(x + dx, yy, z + dz).0, 0 | 3 | 80 | 79 | 174) {
                 c.set(x + dx, yy, z + dz, 174, 0);
                 yy -= 1;
                 remaining -= 1;

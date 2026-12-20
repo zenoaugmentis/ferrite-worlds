@@ -2,12 +2,7 @@ use super::super::{Columns, JavaRandom};
 use super::{Bounds, Piece};
 
 const STAIR_META: [u8; 4] = [2, 1, 3, 0];
-const FRAME_META: [[u8; 4]; 4] = [
-    [0, 2, 3, 1],
-    [1, 3, 0, 2],
-    [2, 0, 3, 1],
-    [3, 1, 0, 2],
-];
+const FRAME_META: [[u8; 4]; 4] = [[0, 2, 3, 1], [1, 3, 0, 2], [2, 0, 3, 1], [3, 1, 0, 2]];
 
 /// Translate local portal-room coordinates into world (x, z) for the piece
 /// orientation. The world y is always `min_y + y`.

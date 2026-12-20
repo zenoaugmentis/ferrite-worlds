@@ -1,4 +1,4 @@
-use super::{Piece, Bounds};
+use super::{Bounds, Piece};
 use crate::world::random::JavaRandom;
 
 pub(super) fn make(
@@ -68,9 +68,7 @@ pub(super) fn make(
     };
 
     let variant = match id {
-        "SHS" => {
-            i32::from(rng.next_int_below(2) == 0) + 2 * i32::from(rng.next_int_below(2) == 0)
-        }
+        "SHS" => i32::from(rng.next_int_below(2) == 0) + 2 * i32::from(rng.next_int_below(2) == 0),
         "SH5C" => {
             rng.next_int_below(2)
                 + 2 * rng.next_int_below(2)

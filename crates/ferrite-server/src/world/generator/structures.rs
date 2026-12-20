@@ -4,12 +4,12 @@ mod jungle;
 mod mine;
 mod pyramid;
 mod stronghold;
-mod witch;
 #[cfg(test)]
 mod stronghold_tests;
 #[cfg(test)]
 mod temple_tests;
 pub mod village;
+mod witch;
 pub use mine::{Mine, MinePart, MineShape};
 
 use super::biomes;
@@ -47,7 +47,12 @@ impl Bounds {
     }
 
     fn contains(self, x: i32, y: i32, z: i32) -> bool {
-        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y && z >= self.min_z && z <= self.max_z
+        x >= self.min_x
+            && x <= self.max_x
+            && y >= self.min_y
+            && y <= self.max_y
+            && z >= self.min_z
+            && z <= self.max_z
     }
 
     fn intersects(self, other: Self) -> bool {
@@ -94,7 +99,15 @@ struct Component {
 }
 
 impl Component {
-    fn scattered(random: &mut JavaRandom, kind: Kind, x: i32, z: i32, width: i32, height: i32, depth: i32) -> Self {
+    fn scattered(
+        random: &mut JavaRandom,
+        kind: Kind,
+        x: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+    ) -> Self {
         let orientation = random.next_int_below(4);
         let bounds = if orientation == 0 || orientation == 2 {
             Bounds::new(x, 64, z, x + width - 1, 64 + height - 1, z + depth - 1)
@@ -161,7 +174,13 @@ impl Component {
         }
     }
 
-    fn downfill(&self, columns: &mut Columns, clip: Bounds, [x, y, z]: [i32; 3], (id, meta): (u16, u8)) {
+    fn downfill(
+        &self,
+        columns: &mut Columns,
+        clip: Bounds,
+        [x, y, z]: [i32; 3],
+        (id, meta): (u16, u8),
+    ) {
         let (x, mut y, z) = (self.x(x, z), self.y(y), self.z(x, z));
         while clip.contains(x, y, z) {
             let existing = columns.block(x, y, z).0;
@@ -192,7 +211,8 @@ impl Component {
             return false;
         }
         self.hpos = total / count;
-        self.bounds.offset(0, self.hpos - self.bounds.min_y + y_offset, 0);
+        self.bounds
+            .offset(0, self.hpos - self.bounds.min_y + y_offset, 0);
         true
     }
 
@@ -223,7 +243,13 @@ impl Component {
 
     // Both temple types use the same loot. The book and number of picks
     // are drawn even when this population square excludes the chest.
-    fn temple_chest(&self, columns: &mut Columns, clip: Bounds, rng: &mut JavaRandom, [u, level, v]: [i32; 3]) -> bool {
+    fn temple_chest(
+        &self,
+        columns: &mut Columns,
+        clip: Bounds,
+        rng: &mut JavaRandom,
+        [u, level, v]: [i32; 3],
+    ) -> bool {
         use super::dungeons::{LootEntry, chest_facing, enchant_book, roll_inventory};
         const LOOT: [LootEntry; 11] = [
             (264, 0, 1, 3, 3),
@@ -356,20 +382,31 @@ impl Structures {
         self.prepare_window(seed, terrain, cx, cz, 0);
     }
 
-    pub(super) fn prepare_window(&mut self, seed: i64, terrain: &Terrain, cx: i32, cz: i32, radius: i32) {
+    pub(super) fn prepare_window(
+        &mut self,
+        seed: i64,
+        terrain: &Terrain,
+        cx: i32,
+        cz: i32,
+        radius: i32,
+    ) {
         let reach = 8 + radius;
         let mut random = JavaRandom::new(seed);
         let x_multiplier = random.next_long();
         let z_multiplier = random.next_long();
         for (x, z) in strongholds(seed, terrain) {
             if x.abs_diff(cx) <= reach as u32 && z.abs_diff(cz) <= reach as u32 {
-                self.holds.entry((x, z)).or_insert_with(|| stronghold::plan(seed, [x_multiplier, z_multiplier], x, z));
+                self.holds
+                    .entry((x, z))
+                    .or_insert_with(|| stronghold::plan(seed, [x_multiplier, z_multiplier], x, z));
             }
         }
         for x in cx - reach..=cx + reach {
             for z in cz - reach..=cz + reach {
                 if let Some(mut rng) = mine::candidate(seed, [x_multiplier, z_multiplier], x, z) {
-                    self.mines.entry((x, z)).or_insert_with(|| Mine::build(&mut rng, x, z));
+                    self.mines
+                        .entry((x, z))
+                        .or_insert_with(|| Mine::build(&mut rng, x, z));
                 }
             }
         }
@@ -396,19 +433,34 @@ impl Structures {
                 }
                 let (kind, width, height, depth) = match scattered_kind(terrain, start_x, start_z) {
                     Some(Feature::WitchHut) => (Kind::WitchHut, 7, 5, 9),
-                    Some(Feature::JungleTemple) => (Kind::JungleTemple { placed: [false; 2] }, 12, 10, 15),
+                    Some(Feature::JungleTemple) => {
+                        (Kind::JungleTemple { placed: [false; 2] }, 12, 10, 15)
+                    }
                     Some(Feature::DesertTemple) => (Kind::DesertTemple, 21, 15, 21),
                     _ => continue,
                 };
                 let mut random = start_random(seed, [x_multiplier, z_multiplier], start_x, start_z);
-                let component =
-                    Component::scattered(&mut random, kind, start_x * 16, start_z * 16, width, height, depth);
+                let component = Component::scattered(
+                    &mut random,
+                    kind,
+                    start_x * 16,
+                    start_z * 16,
+                    width,
+                    height,
+                    depth,
+                );
                 self.scattered.insert((start_x, start_z), component);
             }
         }
     }
 
-    pub fn populate(&mut self, columns: &mut Columns, random: &mut JavaRandom, cx: i32, cz: i32) -> bool {
+    pub fn populate(
+        &mut self,
+        columns: &mut Columns,
+        random: &mut JavaRandom,
+        cx: i32,
+        cz: i32,
+    ) -> bool {
         self.populate_with_villages(columns, random, cx, cz).0
     }
 
@@ -487,7 +539,8 @@ fn scattered_kind(terrain: &Terrain, x: i32, z: i32) -> Option<Feature> {
 }
 
 fn start_random(seed: i64, [mx, mz]: [i64; 2], x: i32, z: i32) -> JavaRandom {
-    let mut random = JavaRandom::new(i64::from(x).wrapping_mul(mx) ^ i64::from(z).wrapping_mul(mz) ^ seed);
+    let mut random =
+        JavaRandom::new(i64::from(x).wrapping_mul(mx) ^ i64::from(z).wrapping_mul(mz) ^ seed);
     // MapGenStructure draws once before the start predicate.
     random.next_int();
     random
@@ -530,7 +583,9 @@ impl<'a> StructureLocator<'a> {
         [
             mine.then_some(Feature::Mineshaft),
             village.then_some(Feature::Village),
-            self.strongholds.contains(&(x, z)).then_some(Feature::Stronghold),
+            self.strongholds
+                .contains(&(x, z))
+                .then_some(Feature::Stronghold),
             scattered,
         ]
         .into_iter()
@@ -551,7 +606,12 @@ fn strongholds(seed: i64, terrain: &Terrain) -> [(i32, i32); 3] {
         let (x0, z0) = (cx * 4 + 2 - 28, cz * 4 + 2 - 28);
         let mut chosen = (cx, cz);
         let mut replacements = 0;
-        for (i, id) in terrain.layers().generation(x0, z0, 57, 57).into_iter().enumerate() {
+        for (i, id) in terrain
+            .layers()
+            .generation(x0, z0, 57, 57)
+            .into_iter()
+            .enumerate()
+        {
             if biomes::get(id).min_height <= 0.0 {
                 continue;
             }

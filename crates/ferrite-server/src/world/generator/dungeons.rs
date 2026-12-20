@@ -5,7 +5,7 @@
 //! spawner id. Chest loot draws preserve the random stream for the mob
 //! selection and later ore veins. Later picks overwrite earlier stacks in the same slot.
 
-use super::lakes::{is_air, is_solid, Columns};
+use super::lakes::{Columns, is_air, is_solid};
 use crate::world::random::JavaRandom;
 
 const COBBLE: u16 = 4;
@@ -137,9 +137,8 @@ fn opaque(id: u16) -> bool {
 pub(super) fn enchant_book(random: &mut JavaRandom) -> (i32, Vec<i32>) {
     let enchantability = 1;
     let halved = enchantability / 2;
-    let enchantability = 1
-        + random.next_int_below(halved / 2 + 1)
-        + random.next_int_below(halved / 2 + 1);
+    let enchantability =
+        1 + random.next_int_below(halved / 2 + 1) + random.next_int_below(halved / 2 + 1);
     let mut level = enchantability + 30;
     let bonus = random.next_float() + random.next_float() - 1.0;
     level = (level as f32 * (1.0 + bonus * 0.15) + 0.5) as i32;
@@ -282,30 +281,174 @@ struct Enchant {
 
 fn enchants() -> &'static [Enchant] {
     static TABLE: &[Enchant] = &[
-        Enchant { id: 0, weight: 10, max_level: 4, min: &[1, 12, 23, 34], max: &[21, 32, 43, 54] },
-        Enchant { id: 1, weight: 5, max_level: 4, min: &[10, 18, 26, 34], max: &[22, 30, 38, 46] },
-        Enchant { id: 2, weight: 5, max_level: 4, min: &[5, 11, 17, 23], max: &[15, 21, 27, 33] },
-        Enchant { id: 3, weight: 2, max_level: 4, min: &[5, 13, 21, 29], max: &[17, 25, 33, 41] },
-        Enchant { id: 4, weight: 5, max_level: 4, min: &[3, 9, 15, 21], max: &[18, 24, 30, 36] },
-        Enchant { id: 5, weight: 2, max_level: 3, min: &[10, 20, 30], max: &[40, 50, 60] },
-        Enchant { id: 6, weight: 2, max_level: 1, min: &[1], max: &[41] },
-        Enchant { id: 7, weight: 1, max_level: 3, min: &[10, 30, 50], max: &[61, 71, 81] },
-        Enchant { id: 16, weight: 10, max_level: 5, min: &[1, 12, 23, 34, 45], max: &[21, 32, 43, 54, 65] },
-        Enchant { id: 17, weight: 5, max_level: 5, min: &[5, 13, 21, 29, 37], max: &[25, 33, 41, 49, 57] },
-        Enchant { id: 18, weight: 5, max_level: 5, min: &[5, 13, 21, 29, 37], max: &[25, 33, 41, 49, 57] },
-        Enchant { id: 19, weight: 5, max_level: 2, min: &[5, 25], max: &[61, 71] },
-        Enchant { id: 20, weight: 2, max_level: 2, min: &[10, 30], max: &[61, 71] },
-        Enchant { id: 21, weight: 2, max_level: 3, min: &[15, 24, 33], max: &[61, 71, 81] },
-        Enchant { id: 32, weight: 10, max_level: 5, min: &[1, 11, 21, 31, 41], max: &[61, 71, 81, 91, 101] },
-        Enchant { id: 33, weight: 1, max_level: 1, min: &[15], max: &[61] },
-        Enchant { id: 34, weight: 5, max_level: 3, min: &[5, 13, 21], max: &[61, 71, 81] },
-        Enchant { id: 35, weight: 2, max_level: 3, min: &[15, 24, 33], max: &[61, 71, 81] },
-        Enchant { id: 48, weight: 10, max_level: 5, min: &[1, 11, 21, 31, 41], max: &[16, 26, 36, 46, 56] },
-        Enchant { id: 49, weight: 2, max_level: 2, min: &[12, 32], max: &[37, 57] },
-        Enchant { id: 50, weight: 2, max_level: 1, min: &[20], max: &[50] },
-        Enchant { id: 51, weight: 1, max_level: 1, min: &[20], max: &[50] },
-        Enchant { id: 61, weight: 2, max_level: 3, min: &[15, 24, 33], max: &[61, 71, 81] },
-        Enchant { id: 62, weight: 2, max_level: 3, min: &[15, 24, 33], max: &[61, 71, 81] },
+        Enchant {
+            id: 0,
+            weight: 10,
+            max_level: 4,
+            min: &[1, 12, 23, 34],
+            max: &[21, 32, 43, 54],
+        },
+        Enchant {
+            id: 1,
+            weight: 5,
+            max_level: 4,
+            min: &[10, 18, 26, 34],
+            max: &[22, 30, 38, 46],
+        },
+        Enchant {
+            id: 2,
+            weight: 5,
+            max_level: 4,
+            min: &[5, 11, 17, 23],
+            max: &[15, 21, 27, 33],
+        },
+        Enchant {
+            id: 3,
+            weight: 2,
+            max_level: 4,
+            min: &[5, 13, 21, 29],
+            max: &[17, 25, 33, 41],
+        },
+        Enchant {
+            id: 4,
+            weight: 5,
+            max_level: 4,
+            min: &[3, 9, 15, 21],
+            max: &[18, 24, 30, 36],
+        },
+        Enchant {
+            id: 5,
+            weight: 2,
+            max_level: 3,
+            min: &[10, 20, 30],
+            max: &[40, 50, 60],
+        },
+        Enchant {
+            id: 6,
+            weight: 2,
+            max_level: 1,
+            min: &[1],
+            max: &[41],
+        },
+        Enchant {
+            id: 7,
+            weight: 1,
+            max_level: 3,
+            min: &[10, 30, 50],
+            max: &[61, 71, 81],
+        },
+        Enchant {
+            id: 16,
+            weight: 10,
+            max_level: 5,
+            min: &[1, 12, 23, 34, 45],
+            max: &[21, 32, 43, 54, 65],
+        },
+        Enchant {
+            id: 17,
+            weight: 5,
+            max_level: 5,
+            min: &[5, 13, 21, 29, 37],
+            max: &[25, 33, 41, 49, 57],
+        },
+        Enchant {
+            id: 18,
+            weight: 5,
+            max_level: 5,
+            min: &[5, 13, 21, 29, 37],
+            max: &[25, 33, 41, 49, 57],
+        },
+        Enchant {
+            id: 19,
+            weight: 5,
+            max_level: 2,
+            min: &[5, 25],
+            max: &[61, 71],
+        },
+        Enchant {
+            id: 20,
+            weight: 2,
+            max_level: 2,
+            min: &[10, 30],
+            max: &[61, 71],
+        },
+        Enchant {
+            id: 21,
+            weight: 2,
+            max_level: 3,
+            min: &[15, 24, 33],
+            max: &[61, 71, 81],
+        },
+        Enchant {
+            id: 32,
+            weight: 10,
+            max_level: 5,
+            min: &[1, 11, 21, 31, 41],
+            max: &[61, 71, 81, 91, 101],
+        },
+        Enchant {
+            id: 33,
+            weight: 1,
+            max_level: 1,
+            min: &[15],
+            max: &[61],
+        },
+        Enchant {
+            id: 34,
+            weight: 5,
+            max_level: 3,
+            min: &[5, 13, 21],
+            max: &[61, 71, 81],
+        },
+        Enchant {
+            id: 35,
+            weight: 2,
+            max_level: 3,
+            min: &[15, 24, 33],
+            max: &[61, 71, 81],
+        },
+        Enchant {
+            id: 48,
+            weight: 10,
+            max_level: 5,
+            min: &[1, 11, 21, 31, 41],
+            max: &[16, 26, 36, 46, 56],
+        },
+        Enchant {
+            id: 49,
+            weight: 2,
+            max_level: 2,
+            min: &[12, 32],
+            max: &[37, 57],
+        },
+        Enchant {
+            id: 50,
+            weight: 2,
+            max_level: 1,
+            min: &[20],
+            max: &[50],
+        },
+        Enchant {
+            id: 51,
+            weight: 1,
+            max_level: 1,
+            min: &[20],
+            max: &[50],
+        },
+        Enchant {
+            id: 61,
+            weight: 2,
+            max_level: 3,
+            min: &[15, 24, 33],
+            max: &[61, 71, 81],
+        },
+        Enchant {
+            id: 62,
+            weight: 2,
+            max_level: 3,
+            min: &[15, 24, 33],
+            max: &[61, 71, 81],
+        },
     ];
     TABLE
 }
@@ -313,9 +456,10 @@ fn enchants() -> &'static [Enchant] {
 /// Levels are tried from 1 upward. The first level that does not fit stops
 /// the enchantment, even when a higher level would have fit.
 fn enchant_level(enchant: &Enchant, power: i32) -> Option<i16> {
-    (0..enchant.max_level as usize).rev()
+    (0..enchant.max_level as usize)
+        .rev()
         .find(|&i| (enchant.min[i]..=enchant.max[i]).contains(&power))
-        .map(|i| (i+1) as i16)
+        .map(|i| (i + 1) as i16)
 }
 
 /// `chosen.canApplyTogether(candidate)` is false. The same enchantment rejects
@@ -350,7 +494,11 @@ fn rejects(chosen: i32, candidate: i32) -> bool {
 }
 
 fn weight_of(id: i32) -> i32 {
-    enchants().iter().find(|enchant| enchant.id == id).map(|enchant| enchant.weight).unwrap_or(0)
+    enchants()
+        .iter()
+        .find(|enchant| enchant.id == id)
+        .map(|enchant| enchant.weight)
+        .unwrap_or(0)
 }
 
 impl EnchantMap {
@@ -388,7 +536,11 @@ impl EnchantMap {
             chain += 1;
         }
         let node = self.nodes.len();
-        self.nodes.push(Node { hash, key, next: None });
+        self.nodes.push(Node {
+            hash,
+            key,
+            next: None,
+        });
         if let Some(tail) = tail {
             self.nodes[tail].next = Some(node);
         } else {
@@ -529,12 +681,20 @@ mod tests {
         ];
         assert_eq!(
             order(&all),
-            vec![0, 32, 1, 33, 2, 34, 3, 35, 4, 5, 6, 7, 16, 48, 17, 49, 18, 50, 19, 51, 20, 21, 61, 62]
+            vec![
+                0, 32, 1, 33, 2, 34, 3, 35, 4, 5, 6, 7, 16, 48, 17, 49, 18, 50, 19, 51, 20, 21, 61,
+                62
+            ]
         );
-        assert_eq!(order(&all[..13]), vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20]);
+        assert_eq!(
+            order(&all[..13]),
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20]
+        );
         assert_eq!(
             order(&all[..20]),
-            vec![0, 32, 1, 33, 2, 34, 3, 35, 4, 5, 6, 7, 16, 48, 17, 49, 18, 19, 20, 21]
+            vec![
+                0, 32, 1, 33, 2, 34, 3, 35, 4, 5, 6, 7, 16, 48, 17, 49, 18, 19, 20, 21
+            ]
         );
     }
 }

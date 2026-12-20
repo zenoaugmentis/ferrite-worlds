@@ -41,7 +41,14 @@ impl Generator {
     /// `provideChunk`: a new chunk, neither populated nor lit.
     pub fn chunk(&self, x: i32, z: i32) -> Chunk {
         let raw = self.terrain.provide(x, z);
-        Chunk::generated(Dimension::Overworld, x, z, &raw.blocks, &raw.meta, raw.biomes)
+        Chunk::generated(
+            Dimension::Overworld,
+            x,
+            z,
+            &raw.blocks,
+            &raw.meta,
+            raw.biomes,
+        )
     }
 
     /// A populated chunk computed in scratch storage, without changing its
@@ -63,7 +70,10 @@ mod tests {
     #[ignore]
     fn matches_a_vanilla_dump() {
         let path = std::env::var("FERRITE_GEN_DUMP").expect("FERRITE_GEN_DUMP");
-        let seed: i64 = std::env::var("FERRITE_GEN_SEED").expect("FERRITE_GEN_SEED").parse().unwrap();
+        let seed: i64 = std::env::var("FERRITE_GEN_SEED")
+            .expect("FERRITE_GEN_SEED")
+            .parse()
+            .unwrap();
         let data = std::fs::read(path).unwrap();
         let terrain = terrain::Terrain::new(seed);
         let record = 1 + 8 + 256 + 131_072 + 65_536;
@@ -98,7 +108,9 @@ mod tests {
                 }
             }
             if block_diff > 0 {
-                problems.push(format!("{block_diff} blocks (first (x, y, z, vanilla, ferrite) {first:?})"));
+                problems.push(format!(
+                    "{block_diff} blocks (first (x, y, z, vanilla, ferrite) {first:?})"
+                ));
             }
             if meta_diff > 0 {
                 problems.push(format!("{meta_diff} metadata"));
@@ -120,7 +132,10 @@ mod tests {
     #[ignore]
     fn matches_oracle_raw() {
         let path = std::env::var("FERRITE_ORACLE").expect("FERRITE_ORACLE");
-        let seed: i64 = std::env::var("FERRITE_GEN_SEED").expect("FERRITE_GEN_SEED").parse().unwrap();
+        let seed: i64 = std::env::var("FERRITE_GEN_SEED")
+            .expect("FERRITE_GEN_SEED")
+            .parse()
+            .unwrap();
         let data = std::fs::read(path).unwrap();
         let dump = oracle::parse(&data, seed).unwrap();
         assert_eq!(dump.mode, oracle::Mode::Raw);
@@ -145,7 +160,9 @@ mod tests {
                     meta_diff += 1;
                 }
             }
-            let biome_diff = (0..256).filter(|&i| raw.biomes[i] != record.biomes[i]).count();
+            let biome_diff = (0..256)
+                .filter(|&i| raw.biomes[i] != record.biomes[i])
+                .count();
             if biome_diff > 0 {
                 problems.push(format!("{biome_diff} biomes"));
             }
@@ -160,11 +177,20 @@ mod tests {
             if !problems.is_empty() {
                 bad_chunks += 1;
                 if bad_chunks <= 8 {
-                    println!("chunk ({},{}): {}", record.cx, record.cz, problems.join(", "));
+                    println!(
+                        "chunk ({},{}): {}",
+                        record.cx,
+                        record.cz,
+                        problems.join(", ")
+                    );
                 }
             }
         }
-        println!("seed {}: {} chunks, {bad_chunks} differ", dump.seed, dump.records.len());
+        println!(
+            "seed {}: {} chunks, {bad_chunks} differ",
+            dump.seed,
+            dump.records.len()
+        );
         assert_eq!(bad_chunks, 0);
     }
 

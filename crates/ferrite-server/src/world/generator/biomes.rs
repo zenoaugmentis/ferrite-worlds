@@ -170,7 +170,10 @@ fn table() -> &'static [Option<Biome>] {
 
 /// `BiomeGenBase.getBiome`: `None` for an unused ID.
 pub fn biome(id: i32) -> Option<&'static Biome> {
-    usize::try_from(id).ok().and_then(|id| table().get(id)).and_then(Option::as_ref)
+    usize::try_from(id)
+        .ok()
+        .and_then(|id| table().get(id))
+        .and_then(Option::as_ref)
 }
 
 /// A biome that exists; the generator only makes those.
@@ -233,7 +236,10 @@ mod tests {
     fn the_table_holds_vanillas_biomes() {
         assert_eq!(table().iter().flatten().count(), 61);
         let plains = get(PLAINS);
-        assert_eq!((plains.min_height, plains.max_height, plains.temperature), (0.125, 0.05, 0.8));
+        assert_eq!(
+            (plains.min_height, plains.max_height, plains.temperature),
+            (0.125, 0.05, 0.8)
+        );
         assert_eq!(plains.decoration.trees, -999);
         assert_eq!(get(DESERT).top, 12);
         // Mutated biomes sit 128 above their base and compare equal to it.

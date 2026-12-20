@@ -13,7 +13,8 @@ const MULTIPLIER: i64 = 6_364_136_223_846_793_005;
 const INCREMENT: i64 = 1_442_695_040_888_963_407;
 
 fn step(seed: i64, add: i64) -> i64 {
-    seed.wrapping_mul(seed.wrapping_mul(MULTIPLIER).wrapping_add(INCREMENT)).wrapping_add(add)
+    seed.wrapping_mul(seed.wrapping_mul(MULTIPLIER).wrapping_add(INCREMENT))
+        .wrapping_add(add)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,7 +217,8 @@ impl BiomeLayers {
         let me = &self.layers[layer];
         let ws = me.world_seed;
         let (wu, hu) = (w as usize, h as usize);
-        let draw = |i: usize, j: usize| Draw::at(ws, i64::from(x + i as i32), i64::from(z + j as i32));
+        let draw =
+            |i: usize, j: usize| Draw::at(ws, i64::from(x + i as i32), i64::from(z + j as i32));
         let mut out = vec![0; wu * hu];
         match me.kind {
             Kind::Island => {
@@ -243,7 +245,11 @@ impl BiomeLayers {
                     let mut a = parent[(j) * pwu];
                     let mut b = parent[(j + 1) * pwu];
                     for i in 0..pwu - 1 {
-                        let mut d = Draw::at(ws, i64::from(i as i32 + px << 1), i64::from(j as i32 + pz << 1));
+                        let mut d = Draw::at(
+                            ws,
+                            i64::from(i as i32 + px << 1),
+                            i64::from(j as i32 + pz << 1),
+                        );
                         let c = parent[i + 1 + j * pwu];
                         let e = parent[i + 1 + (j + 1) * pwu];
                         zoomed[index] = a;
@@ -277,7 +283,13 @@ impl BiomeLayers {
                         let centre = p[i + 1 + (j + 1) * pw];
                         let mut d = draw(i, j);
                         out[i + j * wu] = if matches!(me.kind, Kind::AddMushroomIsland) {
-                            if centre == 0 && n1 == 0 && n2 == 0 && n3 == 0 && n4 == 0 && d.next(100) == 0 {
+                            if centre == 0
+                                && n1 == 0
+                                && n2 == 0
+                                && n3 == 0
+                                && n4 == 0
+                                && d.next(100) == 0
+                            {
                                 biomes::MUSHROOM_ISLAND
                             } else {
                                 centre
@@ -326,11 +338,24 @@ impl BiomeLayers {
                         let south = p[i + 1 + (j + 2) * pw];
                         let centre = p[i + 1 + (j + 1) * pw];
                         out[i + j * wu] = if matches!(me.kind, Kind::DeepOcean) {
-                            let oceans = [north, east, west, south].iter().filter(|&&n| n == 0).count();
-                            if centre == 0 && oceans > 3 { biomes::DEEP_OCEAN } else { centre }
+                            let oceans = [north, east, west, south]
+                                .iter()
+                                .filter(|&&n| n == 0)
+                                .count();
+                            if centre == 0 && oceans > 3 {
+                                biomes::DEEP_OCEAN
+                            } else {
+                                centre
+                            }
                         } else {
                             let mut d = draw(i, j);
-                            if centre == 0 && north == 0 && east == 0 && west == 0 && south == 0 && d.next(2) == 0 {
+                            if centre == 0
+                                && north == 0
+                                && east == 0
+                                && west == 0
+                                && south == 0
+                                && d.next(2) == 0
+                            {
                                 1
                             } else {
                                 centre
@@ -399,7 +424,11 @@ impl BiomeLayers {
                 for j in 0..hu {
                     for i in 0..wu {
                         let mut d = draw(i, j);
-                        out[i + j * wu] = if p[i + j * wu] > 0 { d.next(299_999) + 2 } else { 0 };
+                        out[i + j * wu] = if p[i + j * wu] > 0 {
+                            d.next(299_999) + 2
+                        } else {
+                            0
+                        };
                     }
                 }
             }
@@ -420,8 +449,18 @@ impl BiomeLayers {
                     biomes::BIRCH_FOREST,
                     biomes::SWAMPLAND,
                 ];
-                const COLD: [i32; 4] = [biomes::FOREST, biomes::EXTREME_HILLS, biomes::TAIGA, biomes::PLAINS];
-                const ICE: [i32; 4] = [biomes::ICE_PLAINS, biomes::ICE_PLAINS, biomes::ICE_PLAINS, biomes::COLD_TAIGA];
+                const COLD: [i32; 4] = [
+                    biomes::FOREST,
+                    biomes::EXTREME_HILLS,
+                    biomes::TAIGA,
+                    biomes::PLAINS,
+                ];
+                const ICE: [i32; 4] = [
+                    biomes::ICE_PLAINS,
+                    biomes::ICE_PLAINS,
+                    biomes::ICE_PLAINS,
+                    biomes::COLD_TAIGA,
+                ];
                 let p = self.ints(self.parent(layer), x, z, w, h);
                 for j in 0..hu {
                     for i in 0..wu {
@@ -433,14 +472,26 @@ impl BiomeLayers {
                             value
                         } else if value == 1 {
                             if special > 0 {
-                                if d.next(3) == 0 { biomes::MESA_PLATEAU } else { biomes::MESA_PLATEAU_F }
+                                if d.next(3) == 0 {
+                                    biomes::MESA_PLATEAU
+                                } else {
+                                    biomes::MESA_PLATEAU_F
+                                }
                             } else {
                                 d.select(&WARM)
                             }
                         } else if value == 2 {
-                            if special > 0 { biomes::JUNGLE } else { d.select(&MEDIUM) }
+                            if special > 0 {
+                                biomes::JUNGLE
+                            } else {
+                                d.select(&MEDIUM)
+                            }
                         } else if value == 3 {
-                            if special > 0 { biomes::MEGA_TAIGA } else { d.select(&COLD) }
+                            if special > 0 {
+                                biomes::MEGA_TAIGA
+                            } else {
+                                d.select(&COLD)
+                            }
                         } else if value == 4 {
                             d.select(&ICE)
                         } else {
@@ -475,28 +526,40 @@ impl BiomeLayers {
                         let centre = p[i + 1 + (j + 1) * pw];
                         let river = r[i + 1 + (j + 1) * pw];
                         let mutate = (river - 2) % 29 == 0;
-                        out[i + j * wu] = if centre != 0 && river >= 2 && (river - 2) % 29 == 1 && centre < 128 {
-                            if biomes::biome(centre + 128).is_some() { centre + 128 } else { centre }
-                        } else if d.next(3) != 0 && !mutate {
-                            centre
-                        } else {
-                            let mut hill = hill_of(centre, &mut d);
-                            if mutate && hill != centre {
-                                hill = if biomes::biome(hill + 128).is_some() { hill + 128 } else { centre };
-                            }
-                            if hill == centre {
+                        out[i + j * wu] =
+                            if centre != 0 && river >= 2 && (river - 2) % 29 == 1 && centre < 128 {
+                                if biomes::biome(centre + 128).is_some() {
+                                    centre + 128
+                                } else {
+                                    centre
+                                }
+                            } else if d.next(3) != 0 && !mutate {
                                 centre
                             } else {
-                                let around = [
-                                    p[i + 1 + j * pw],
-                                    p[i + 2 + (j + 1) * pw],
-                                    p[i + (j + 1) * pw],
-                                    p[i + 1 + (j + 2) * pw],
-                                ];
-                                let same = around.iter().filter(|&&n| equal_or_mesa_plateau(n, centre)).count();
-                                if same >= 3 { hill } else { centre }
-                            }
-                        };
+                                let mut hill = hill_of(centre, &mut d);
+                                if mutate && hill != centre {
+                                    hill = if biomes::biome(hill + 128).is_some() {
+                                        hill + 128
+                                    } else {
+                                        centre
+                                    };
+                                }
+                                if hill == centre {
+                                    centre
+                                } else {
+                                    let around = [
+                                        p[i + 1 + j * pw],
+                                        p[i + 2 + (j + 1) * pw],
+                                        p[i + (j + 1) * pw],
+                                        p[i + 1 + (j + 2) * pw],
+                                    ];
+                                    let same = around
+                                        .iter()
+                                        .filter(|&&n| equal_or_mesa_plateau(n, centre))
+                                        .count();
+                                    if same >= 3 { hill } else { centre }
+                                }
+                            };
                     }
                 }
             }
@@ -511,7 +574,11 @@ impl BiomeLayers {
                         let north = fold(p[i + 1 + j * pw]);
                         let south = fold(p[i + 1 + (j + 2) * pw]);
                         let centre = fold(p[i + 1 + (j + 1) * pw]);
-                        out[i + j * wu] = if centre == west && centre == north && centre == east && centre == south {
+                        out[i + j * wu] = if centre == west
+                            && centre == north
+                            && centre == east
+                            && centre == south
+                        {
                             -1
                         } else {
                             biomes::RIVER
@@ -585,7 +652,9 @@ impl BiomeLayers {
                     } else if r[index] == biomes::RIVER {
                         if biome == biomes::ICE_PLAINS {
                             biomes::FROZEN_RIVER
-                        } else if biome != biomes::MUSHROOM_ISLAND && biome != biomes::MUSHROOM_ISLAND_SHORE {
+                        } else if biome != biomes::MUSHROOM_ISLAND
+                            && biome != biomes::MUSHROOM_ISLAND_SHORE
+                        {
                             r[index] & 255
                         } else {
                             biomes::MUSHROOM_ISLAND_SHORE
@@ -663,7 +732,11 @@ impl BiomeLayers {
 fn biome_edge(centre: i32, around: [i32; 4]) -> i32 {
     if equal_or_mesa_plateau(centre, biomes::EXTREME_HILLS) {
         let fits = around.iter().all(|&n| neighbours(n, biomes::EXTREME_HILLS));
-        return if fits { centre } else { biomes::EXTREME_HILLS_EDGE };
+        return if fits {
+            centre
+        } else {
+            biomes::EXTREME_HILLS_EDGE
+        };
     }
     for (from, edge) in [
         (biomes::MESA_PLATEAU_F, biomes::MESA),
@@ -676,7 +749,11 @@ fn biome_edge(centre: i32, around: [i32; 4]) -> i32 {
         }
     }
     if centre == biomes::DESERT {
-        if around.contains(&biomes::ICE_PLAINS) { biomes::EXTREME_HILLS_PLUS } else { centre }
+        if around.contains(&biomes::ICE_PLAINS) {
+            biomes::EXTREME_HILLS_PLUS
+        } else {
+            centre
+        }
     } else if centre == biomes::SWAMPLAND {
         if around
             .iter()
@@ -699,7 +776,9 @@ fn neighbours(a: i32, b: i32) -> bool {
         return true;
     }
     match (biomes::biome(a), biomes::biome(b)) {
-        (Some(a), Some(b)) => a.temp == b.temp || a.temp == Temperature::Medium || b.temp == Temperature::Medium,
+        (Some(a), Some(b)) => {
+            a.temp == b.temp || a.temp == Temperature::Medium || b.temp == Temperature::Medium
+        }
         _ => false,
     }
 }
@@ -745,10 +824,20 @@ fn shore(centre: i32, around: [i32; 4]) -> i32 {
     let biome = biomes::biome(centre);
     let jungle_class = |id: i32| biomes::biome(id).is_some_and(|b| b.same_as as i32 == JUNGLE);
     if centre == MUSHROOM_ISLAND {
-        if around.contains(&OCEAN) { MUSHROOM_ISLAND_SHORE } else { centre }
+        if around.contains(&OCEAN) {
+            MUSHROOM_ISLAND_SHORE
+        } else {
+            centre
+        }
     } else if jungle_class(centre) {
         let fits = |id: i32| {
-            jungle_class(id) || id == JUNGLE_EDGE || id == JUNGLE || id == JUNGLE_HILLS || id == FOREST || id == TAIGA || oceanic(id)
+            jungle_class(id)
+                || id == JUNGLE_EDGE
+                || id == JUNGLE
+                || id == JUNGLE_HILLS
+                || id == FOREST
+                || id == TAIGA
+                || oceanic(id)
         };
         if !around.iter().all(|&n| fits(n)) {
             JUNGLE_EDGE
@@ -757,7 +846,10 @@ fn shore(centre: i32, around: [i32; 4]) -> i32 {
         } else {
             centre
         }
-    } else if centre == EXTREME_HILLS || centre == EXTREME_HILLS_PLUS || centre == EXTREME_HILLS_EDGE {
+    } else if centre == EXTREME_HILLS
+        || centre == EXTREME_HILLS_PLUS
+        || centre == EXTREME_HILLS_EDGE
+    {
         beach_of(centre, around, STONE_BEACH)
     } else if biome.is_some_and(|b| b.snow) {
         beach_of(centre, around, COLD_BEACH)
@@ -769,7 +861,11 @@ fn shore(centre: i32, around: [i32; 4]) -> i32 {
             DESERT
         }
     } else if centre != OCEAN && centre != DEEP_OCEAN && centre != RIVER && centre != SWAMPLAND {
-        if around.iter().any(|&n| oceanic(n)) { BEACH } else { centre }
+        if around.iter().any(|&n| oceanic(n)) {
+            BEACH
+        } else {
+            centre
+        }
     } else {
         centre
     }

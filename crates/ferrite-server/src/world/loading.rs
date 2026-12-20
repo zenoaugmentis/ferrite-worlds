@@ -1,14 +1,14 @@
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
-use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::{Duration, Instant};
 use super::generator::populate::{PopulationWorker, TerrainCache};
 use super::{Chunk, Dimension, WorldReader};
 use crate::metrics::Samples;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ChunkKey {
@@ -177,9 +177,7 @@ impl ChunkLoader {
             let reader = Arc::clone(&world);
             let writer = Arc::clone(&world);
             (
-                Box::new(move |key: ChunkKey| {
-                    reader.read_chunk(key.dimension, key.x, key.z)
-                }),
+                Box::new(move |key: ChunkKey| reader.read_chunk(key.dimension, key.x, key.z)),
                 Box::new(move |key: ChunkKey, chunk: &Chunk| {
                     writer.write_chunk(key.dimension, key.x, key.z, chunk)
                 }),
@@ -202,26 +200,32 @@ impl ChunkLoader {
         let structures = world.level_info().map_features;
         let cache = TerrainCache::new(seed);
         let world = Arc::new(world);
-        Self::with_workers_inner(capacity, workers, |_| {
-            let reader = Arc::clone(&world);
-            let writer = Arc::clone(&world);
-            (
-                Box::new(move |key: ChunkKey| {
-                    if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
-                        return Ok(Some(chunk));
-                    }
-                    Ok(None)
-                }),
-                Box::new(move |key: ChunkKey, chunk: &Chunk| {
-                    writer.write_chunk(key.dimension, key.x, key.z, chunk)
-                }),
-            )
-        }, Some(move |_| {
-            // One generator per CPU worker: the chunk depends only on the
-            // seed and its coordinates, so the worker count and request
-            // order do not change it.
-            cache.worker()
-        }), structures)
+        Self::with_workers_inner(
+            capacity,
+            workers,
+            |_| {
+                let reader = Arc::clone(&world);
+                let writer = Arc::clone(&world);
+                (
+                    Box::new(move |key: ChunkKey| {
+                        if let Some(chunk) = reader.read_chunk(key.dimension, key.x, key.z)? {
+                            return Ok(Some(chunk));
+                        }
+                        Ok(None)
+                    }),
+                    Box::new(move |key: ChunkKey, chunk: &Chunk| {
+                        writer.write_chunk(key.dimension, key.x, key.z, chunk)
+                    }),
+                )
+            },
+            Some(move |_| {
+                // One generator per CPU worker: the chunk depends only on the
+                // seed and its coordinates, so the worker count and request
+                // order do not change it.
+                cache.worker()
+            }),
+            structures,
+        )
     }
 
     #[cfg(test)]
@@ -248,7 +252,13 @@ impl ChunkLoader {
         workers: usize,
         make: impl FnMut(usize) -> (ReadFn, WriteFn),
     ) -> io::Result<Self> {
-        Self::with_workers_inner(capacity, workers, make, None::<fn(usize) -> PopulationWorker>, false)
+        Self::with_workers_inner(
+            capacity,
+            workers,
+            make,
+            None::<fn(usize) -> PopulationWorker>,
+            false,
+        )
     }
     /// As [`ChunkLoader::with_workers`], plus a generation factory. When a
     /// disk read returns `Ok(None)` for an Overworld chunk, the request is
@@ -315,8 +325,8 @@ impl ChunkLoader {
                                 break;
                             }
                             let started = Instant::now();
-                            let result = generator
-                                .generate(request.key.x, request.key.z, structures);
+                            let result =
+                                generator.generate(request.key.x, request.key.z, structures);
                             let read_time = started.elapsed();
                             let completion = Completion {
                                 request,
@@ -1296,7 +1306,10 @@ mod tests {
             let _ = completion;
             completed += 1;
         }
-        assert!(completed < 32, "generation backlog was unexpectedly drained");
+        assert!(
+            completed < 32,
+            "generation backlog was unexpectedly drained"
+        );
         // Dropping the loader must not process the entire backlog: it cancels
         // generation and joins the CPU worker within a bounded time.
         drop(loader);
