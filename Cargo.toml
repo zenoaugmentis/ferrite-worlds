@@ -1,3 +1,6 @@
 [workspace]
 members = ["crates/ferrite-protocol", "crates/ferrite-server"]
 resolver = "3"
+
+[profile.test.package.ferrite-server]
+opt-level = 2
