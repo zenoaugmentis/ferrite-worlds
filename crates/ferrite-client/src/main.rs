@@ -1,4 +1,5 @@
 mod animation;
+mod app;
 mod atlas;
 mod output;
 mod pack;
@@ -11,11 +12,25 @@ use std::path::PathBuf;
 use pack::Pack;
 use texture::Texture;
 
-const USAGE: &str = "Usage: ferrite-client <asset-path | --atlas <game-dir> <asset1,asset2,...> | --tint-probe <colormap> <asset-path> | --tint-preview <game-dir> <colormap> <asset-path>> [--base <client.jar>] [pack.zip|pack-dir ...]";
+const USAGE: &str = "Usage: ferrite-client [--window]
+       ferrite-client <asset-path | --atlas <game-dir> <asset1,asset2,...> | --tint-probe <colormap> <asset-path> | --tint-preview <game-dir> <colormap> <asset-path>> [--base <client.jar>] [pack.zip|pack-dir ...]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    let first = args.next().ok_or(USAGE)?;
+    let Some(first) = args.next() else {
+        return app::run();
+    };
+    if first == "--window" {
+        if args.next().is_some() {
+            return Err("--window takes no arguments".into());
+        }
+        return app::run();
+    }
+    if first == "--help" || first == "-h" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
     let game_dir = if first == "--atlas" || first == "--tint-preview" {
         Some(PathBuf::from(args.next().ok_or("Missing game directory")?))
     } else {
