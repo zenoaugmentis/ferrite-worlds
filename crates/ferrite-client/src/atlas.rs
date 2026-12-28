@@ -1,5 +1,83 @@
 use image::RgbaImage;
 
+use std::collections::HashMap;
+use std::error::Error;
+
+use crate::animation::{MAX_FRAMES, Playback};
+use crate::pack::Pack;
+use crate::texture::Texture;
+use serde_json::{Value, json};
+
+// 256 MiB of RGBA8 data. Check both the source sprites and the padded rectangle.
+const MAX_ATLAS_PIXELS: u64 = 64 * 1024 * 1024;
+
+pub fn build(asset_list: &str, packs: &mut [Pack]) -> Result<(RgbaImage, Value), Box<dyn Error>> {
+    let mut sprites = Vec::new();
+    let mut entries = Vec::new();
+    let mut pixel_count = 0u64;
+    for path in asset_list.split(',') {
+        if path.is_empty() {
+            return Err("Atlas asset paths must be nonempty".into());
+        }
+        let Texture { pixels, frames } = Texture::load(path, packs)?;
+        if entries.len() + frames.len().max(1) > MAX_FRAMES {
+            return Err("too many atlas entries".into());
+        }
+        let size = pixels.width();
+        if frames.is_empty() {
+            pixel_count += u64::from(size) * u64::from(pixels.height());
+            if pixel_count > MAX_ATLAS_PIXELS {
+                return Err("atlas sprite budget exceeded".into());
+            }
+            entries.push((path, None, sprites.len()));
+            sprites.push(pixels);
+            continue;
+        }
+        let mut slots = HashMap::new();
+        for (index, playback) in frames {
+            let slot = match slots.entry(index) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    pixel_count += u64::from(size) * u64::from(size);
+                    if pixel_count > MAX_ATLAS_PIXELS {
+                        return Err("atlas sprite budget exceeded".into());
+                    }
+                    let slot = sprites.len();
+                    sprites.push(
+                        image::imageops::crop_imm(&pixels, 0, index * size, size, size).to_image(),
+                    );
+                    *entry.insert(slot)
+                }
+            };
+            entries.push((path, Some((index, playback)), slot));
+        }
+    }
+    let (atlas, regions) = build_row(&sprites)?;
+    drop(sprites);
+    let mut index_entries = Vec::with_capacity(entries.len());
+    for (path, frame, slot) in entries {
+        let uv = regions[slot];
+        let mut entry = json!({"asset":path,"uv":uv});
+        match frame {
+            Some((index, Playback::Timed(ticks))) => {
+                entry["frame"] = json!(index);
+                entry["ticks"] = json!(ticks);
+                println!("{path} frame={index} ticks={ticks} uv={uv:?}");
+            }
+            Some((index, Playback::Dynamic(kind))) => {
+                entry["frame"] = json!(index);
+                entry["dynamic"] = json!(kind);
+                println!("{path} frame={index} dynamic={kind} uv={uv:?}");
+            }
+            None => println!("{path} uv={uv:?}"),
+        }
+        index_entries.push(entry);
+    }
+    let mut index = json!({"width":atlas.width(),"height":atlas.height()});
+    index["entries"] = Value::Array(index_entries);
+    Ok((atlas, index))
+}
+
 const DEFAULT_ROW_WIDTH: u32 = 1024;
 
 pub fn build_row(sprites: &[RgbaImage]) -> Result<(RgbaImage, Vec<[f32; 4]>), String> {
@@ -30,6 +108,9 @@ pub fn build_row(sprites: &[RgbaImage]) -> Result<(RgbaImage, Vec<[f32; 4]>), St
         row_height = row_height.max(h);
     }
     let height = y.checked_add(row_height).ok_or("atlas height overflow")?;
+    if u64::from(width) * u64::from(height) > MAX_ATLAS_PIXELS {
+        return Err("atlas dimensions exceed memory budget".into());
+    }
     let mut atlas = RgbaImage::new(width, height);
     let mut regions = Vec::with_capacity(sprites.len());
     for (sprite, (x, y)) in sprites.iter().zip(positions) {
