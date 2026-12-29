@@ -339,6 +339,7 @@ impl PopulationWorker {
         #[cfg(test)]
         let t_reserve = timing.then(std::time::Instant::now);
         let mut columns = Columns::with_options(self.cache.seed, structures, true);
+        columns.chunks.reserve(self.raw.len());
         #[cfg(test)]
         let t_columns = timing.then(std::time::Instant::now);
         // No index lock during expensive work. Terrain depends only on the

@@ -36,7 +36,13 @@ const MYCELIUM: u16 = 110;
 /// That is `ChunkProviderServer` while `findingSpawnPoint` is set: `getBlock`
 /// and `setBlock` both load.
 pub struct Columns {
-    pub chunks: std::collections::HashMap<(i32, i32), Chunk>,
+    // The lighting and decoration hot paths use the same integer chunk keys
+    // as the loader. Population order is explicit and never follows this map.
+    pub chunks: std::collections::HashMap<
+        (i32, i32),
+        Chunk,
+        std::hash::BuildHasherDefault<crate::world::loading::KeyHasher>,
+    >,
     pub light: Light,
     pub(super) terrain: terrain::Terrain,
     pub(super) seed: i64,
@@ -54,7 +60,7 @@ impl Columns {
 
     pub(super) fn with_options(seed: i64, structures: bool, raw_only: bool) -> Self {
         Self {
-            chunks: std::collections::HashMap::new(),
+            chunks: Default::default(),
             light: Light::new(Dimension::Overworld.has_sky()),
             terrain: terrain::Terrain::new(seed),
             seed,
