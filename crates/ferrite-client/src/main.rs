@@ -1,6 +1,7 @@
 mod animation;
 mod app;
 mod atlas;
+mod camera;
 mod gpu_trace;
 mod output;
 mod pack;

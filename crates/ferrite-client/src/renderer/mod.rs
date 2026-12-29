@@ -5,6 +5,7 @@ use geometry::Geometry;
 pub use scene::Scene;
 use std::sync::Arc;
 
+use crate::camera::Camera;
 use crate::gpu_trace::record;
 
 use wgpu::{Backend, Backends, CurrentSurfaceTexture, DeviceType};
@@ -75,7 +76,6 @@ pub struct Renderer {
     present_mode: wgpu::PresentMode,
     first_frame: bool,
     surface_lost: bool,
-    scene: Scene,
     geometry: Option<Geometry>,
 }
 
@@ -178,7 +178,6 @@ impl Renderer {
                 present_mode,
                 first_frame: true,
                 surface_lost: false,
-                scene: Scene::default(),
                 geometry: None,
             });
         }
@@ -187,18 +186,16 @@ impl Renderer {
         ))
     }
 
-    pub fn select_scene(&mut self, scene: Scene) {
-        self.scene = scene;
-        println!("Scene: {scene:?}");
-        self.window.request_redraw();
-    }
-
     fn invalidate(&mut self) {
         self.configured = None;
     }
 
-    pub fn draw(&mut self) -> Result<Frame, String> {
-        let size = self.window.inner_size();
+    pub fn draw(
+        &mut self,
+        size: PhysicalSize<u32>,
+        scene: Scene,
+        camera: Camera,
+    ) -> Result<Frame, String> {
         let action = surface_action(
             self.configured,
             size,
@@ -302,7 +299,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            geometry.draw(&mut pass, &self.queue, self.scene);
+            geometry.draw(&mut pass, &self.queue, scene, camera);
         }
         record(format_args!("submit begin"));
         self.queue.submit([encoder.finish()]);
@@ -316,8 +313,9 @@ impl Renderer {
             println!("First frame presented");
             println!(
                 "Scene: {:?} | 0 sky, 1 triangle, 2 square, 3 cube, 4 overlap",
-                self.scene
+                scene
             );
+            println!("Click to fly | WASD, Space/Shift, Ctrl boost | R reset | Esc release");
             self.first_frame = false;
         }
         Ok(Frame::Presented)

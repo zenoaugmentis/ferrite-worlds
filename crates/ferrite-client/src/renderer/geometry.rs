@@ -2,6 +2,7 @@ use wgpu::util::DeviceExt;
 use winit::dpi::PhysicalSize;
 
 use super::scene::{Mesh, Scene, Vertex};
+use crate::camera::Camera;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -102,12 +103,18 @@ impl Geometry {
         }
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, queue: &wgpu::Queue, scene: Scene) {
+    pub fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        queue: &wgpu::Queue,
+        scene: Scene,
+        camera: Camera,
+    ) {
         if scene == Scene::Sky {
             return;
         }
         let aspect = self.size.width as f32 / self.size.height as f32;
-        let matrix = scene.view_projection(aspect).to_cols_array();
+        let matrix = camera.view_projection(aspect).to_cols_array();
         queue.write_buffer(&self.matrix, 0, bytemuck::bytes_of(&matrix));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bindings, &[]);
