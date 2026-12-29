@@ -28,6 +28,10 @@ CASES = [
     ("mine", 12345, 21, -5, 4, True),
     ("mine", 12345, 20, -7, 5, True),
     ("raw", 12345, 0, 0, 2, True),
+    # Cross both zero axes on eight additional seeds, including signed limits.
+    *(("raw", seed, -1, -1, 2, True)
+      for seed in [-(1 << 63), -42, 0, 1, 42, 777, 98765, (1 << 63) - 1]),
+    ("isolated", -(1 << 63), -1, -1, 1, False),
     ("pop", 12345, -2, -2, 4, False),
     *(("pop", seed, 0, 0, side, enabled)
       for seed, side in [(1, 4), (12345, 6)] for enabled in (False, True)),
@@ -44,6 +48,8 @@ CASES = [
     ("isolated", 12345, -24, 26, 1, False),
     # Swamp canopy overlap, a second swamp, and mutation samples from biomeSamples.
     ("isolated", 98765, 26, 38, 1, False),
+    # Structure lost by the experimental combined window along Z.
+    *(("isolated", 42, 182, -103, 1, enabled) for enabled in (False, True)),
     ("isolated", 777, 2, -8, 1, False),
     ("isolated", 777, -42, -126, 1, False),
     ("isolated", 98765, -4, -54, 1, False),
@@ -286,6 +292,8 @@ def verify(jar, work):
         result.check_returncode()
         if "1 passed" not in result.stdout:
             raise RuntimeError(f"No matching test for {mode}")
+    seeds = sorted({case[1] for case in CASES})
+    print(f"Overworld: {len(paths)} chunk cases passed; {len(seeds)} seeds: {seeds}", flush=True)
 
 
 if __name__ == "__main__":

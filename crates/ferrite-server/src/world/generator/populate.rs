@@ -1087,6 +1087,31 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_requests_keep_the_isolated_structure_at_seed_42() {
+        // Oracle1710 isolated 42 182 -103 1 1 1: a single combined window
+        // for this pair loses 1129 structure changes, in either request order.
+        let mut first = None;
+        for order in [[-104, -103], [-103, -104]] {
+            let mut worker = PopulationWorker::new(42);
+            for z in order {
+                let c = worker.generate(182, z, true);
+                if z == -103 {
+                    for (y, meta) in [(67, 0), (68, 0), (69, 0), (70, 0), (71, 2)] {
+                        let block = c.block(0, y, 0).unwrap();
+                        assert_eq!((block.id, block.meta), (3, meta));
+                    }
+                    let result = fingerprint(&c);
+                    if let Some(previous) = &first {
+                        assert!(&result == previous, "request order changed NBT");
+                    } else {
+                        first = Some(result);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_swamp_crowns_preserve_java_heights_and_decay_bits() {
         // Oracle1710 isolated 98765 26 38 1 1 0: the small-oak replacement
         // rule used to leave the last column at 63 and flip decay bits.
@@ -1190,9 +1215,33 @@ mod tests {
             (-46, 59),
             (-45, 59),
         ];
-        let reference = jobs.map(|(x, z)| fingerprint(&isolated_chunk(12345, x, z, true)));
+        assert_worker_reuse(12345, jobs);
+    }
+
+    /// D12 acceptance run: all eight lanes get distinct targets in both
+    /// passes, including negative coordinates and both signed seed limits.
+    #[test]
+    #[ignore]
+    fn signed_seed_limits_match_across_workers() {
+        let jobs = [
+            (-1, -1),
+            (-1, 0),
+            (0, -1),
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (-2, -2),
+        ];
+        for seed in [i64::MIN, i64::MAX] {
+            assert_worker_reuse(seed, jobs);
+        }
+    }
+
+    fn assert_worker_reuse<const N: usize>(seed: i64, jobs: [(i32, i32); N]) {
+        let reference = jobs.map(|(x, z)| fingerprint(&isolated_chunk(seed, x, z, true)));
         for workers in [1, 2, 4, 8] {
-            let cache = TerrainCache::new(12345);
+            let cache = TerrainCache::new(seed);
             let reference = &reference;
             std::thread::scope(|scope| {
                 for lane in 0..workers {
@@ -1208,7 +1257,7 @@ mod tests {
                             assert_eq!(
                                 fingerprint(&worker.generate(x, z, true)),
                                 reference[i],
-                                "chunk ({x},{z}) on worker {lane} of {workers}"
+                                "seed {seed}, chunk ({x},{z}) on worker {lane} of {workers}"
                             );
                         }
                     });
@@ -1285,7 +1334,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_shared_window_vs_independent() {
-        let pairs = [
+        let mut pairs = vec![
             (12345i64, 0, 0),
             (12345, -46, 59),
             (12345, -26, 49),
@@ -1295,53 +1344,94 @@ mod tests {
             (1, -182, 94),
             (42, 182, -104),
         ];
+        // Preserve the original +X benchmark for historical comparisons.
+        // Extended mode includes both axes and both orders of each pair.
+        let extended = std::env::var_os("FERRITE_D12_EXTENDED").is_some();
+        let mut directions = vec![(1_i32, 0_i32)];
+        if extended {
+            directions.extend([(-1, 0), (0, 1), (0, -1)]);
+            pairs.extend([
+                (i64::MIN, -1, -1),
+                (i64::MAX, 0, 0),
+                (98765, 26, 38),
+                (12345, -96, -65),
+            ]);
+        }
+        let mut mismatches = Vec::new();
         for structures in [false, true] {
             let mut total_independent = std::time::Duration::ZERO;
             let mut total_shared = std::time::Duration::ZERO;
             let mut compared = 0usize;
-            for &(seed, x, z) in &pairs {
-                let targets = [(x, z), (x + 1, z)];
-                let start = std::time::Instant::now();
-                let cache = TerrainCache::new(seed);
-                let mut worker = cache.worker();
-                let expected = targets.map(|(tx, tz)| worker.generate(tx, tz, structures));
-                total_independent += start.elapsed();
-
-                let start = std::time::Instant::now();
-                let mut columns = Columns::with_options(seed, structures, true);
-                for wx in x - 6..=x + 7 {
-                    for wz in z - 6..=z + 6 {
-                        let raw = columns.raw_chunk(wx, wz);
-                        columns.chunks.insert((wx, wz), raw);
+            for &(dx, dz) in &directions {
+                for &(seed, x, z) in &pairs {
+                    let end = (x + dx.abs(), z + dz.abs());
+                    let mut targets = [(x, z), end];
+                    if dx < 0 || dz < 0 {
+                        targets.reverse();
                     }
-                }
-                if structures {
-                    columns
-                        .structure_starts
-                        .prepare_window(seed, &columns.terrain, x, z, 6);
-                    columns
-                        .structure_starts
-                        .prepare_window(seed, &columns.terrain, x + 1, z, 6);
-                }
-                for wx in x - 4..=x + 5 {
-                    for wz in z - 4..=z + 4 {
-                        columns.populate_at(wx, wz);
-                    }
-                }
-                total_shared += start.elapsed();
+                    let start = std::time::Instant::now();
+                    let cache = TerrainCache::new(seed);
+                    let mut worker = cache.worker();
+                    let expected = targets.map(|(tx, tz)| worker.generate(tx, tz, structures));
+                    total_independent += start.elapsed();
 
-                for (pos, chunk) in targets.iter().zip(&expected) {
-                    assert!(
-                        fingerprint(chunk) == fingerprint(&columns.chunks[pos]),
-                        "mismatch structures={structures} seed={seed} target={pos:?}"
-                    );
-                    compared += 1;
+                    let start = std::time::Instant::now();
+                    let mut columns = Columns::with_options(seed, structures, true);
+                    let radius = POPULATION_RADIUS + READ_RADIUS;
+                    for wx in x - radius..=end.0 + radius {
+                        for wz in z - radius..=end.1 + radius {
+                            let raw = columns.raw_chunk(wx, wz);
+                            columns.chunks.insert((wx, wz), raw);
+                        }
+                    }
+                    if structures {
+                        for (tx, tz) in targets {
+                            columns.structure_starts.prepare_window(
+                                seed,
+                                &columns.terrain,
+                                tx,
+                                tz,
+                                radius,
+                            );
+                        }
+                    }
+                    for wx in x - POPULATION_RADIUS..=end.0 + POPULATION_RADIUS {
+                        for wz in z - POPULATION_RADIUS..=end.1 + POPULATION_RADIUS {
+                            columns.populate_at(wx, wz);
+                        }
+                    }
+                    total_shared += start.elapsed();
+
+                    for (pos, chunk) in targets.iter().zip(&expected) {
+                        if fingerprint(chunk) != fingerprint(&columns.chunks[pos]) {
+                            let shared = &columns.chunks[pos];
+                            let mut cells = 0;
+                            for x in 0..16 {
+                                for z in 0..16 {
+                                    for y in 0..256 {
+                                        let a = chunk.block(x, y, z).unwrap();
+                                        let b = shared.block(x, y, z).unwrap();
+                                        if (a.id, a.meta) != (b.id, b.meta) {
+                                            cells += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!("seed={seed} target={pos:?}: {cells} block differences");
+                            mismatches.push((structures, seed, targets, *pos));
+                        }
+                        compared += 1;
+                    }
                 }
             }
-            assert_eq!(compared, 16);
+            assert_eq!(compared, pairs.len() * directions.len() * 2);
             println!(
                 "structures={structures} independent {total_independent:?}, shared {total_shared:?}, compared {compared}"
             );
         }
+        assert!(
+            mismatches.is_empty(),
+            "(structures, seed, request order, target): {mismatches:?}"
+        );
     }
 }
