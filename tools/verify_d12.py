@@ -152,6 +152,18 @@ def verify(jar, work):
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8",
                     "-cp", "server.jar", "-d", ".", ROOT / "tools/Oracle1710.java"], cwd=work, check=True)
     java = ["java", f"-Djava.io.tmpdir={work}", "-cp", os.pathsep.join(map(str, (work, jar))), "Oracle1710"]
+    animals = subprocess.run([*java, "animals"], cwd=work, check=True, timeout=120,
+                             text=True, stdout=subprocess.PIPE)
+    fixture = ROOT / "crates/ferrite-server/data/animals-1.7.10.txt"
+    if animals.stdout.splitlines() != fixture.read_text(encoding="utf-8").splitlines():
+        raise ValueError("Animal spawn fixture differs from Java")
+    for test in ("initial_herds_match_java_on_grass", "animal_surfaces_match_java"):
+        result = subprocess.run(["cargo", "test", "--release", "-p", "ferrite-server", "--lib",
+                                 "world::generator::animals::tests::" + test, "--", "--exact"],
+                                cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+        print(result.stdout, flush=True)
+        if "1 passed" not in result.stdout:
+            raise RuntimeError(f"Missing animal comparison: {test}")
     rails = subprocess.run([*java, "rails"], cwd=work, check=True, timeout=120,
                            text=True, stdout=subprocess.PIPE)
     fixture = ROOT / "crates/ferrite-server/data/rails-1.7.10.txt"

@@ -125,17 +125,23 @@ fn can_spawn(c: &mut Columns, x: i32, y: i32, z: i32) -> bool {
     }
     // World.doesBlockHaveSolidTopSurface, including top slabs and upside-down stairs.
     let (floor, meta) = c.block(x, y - 1, z);
-    let opaque = |id| blocks::info(id).is_some_and(|b| b.opaque_cube);
+    // Rendering opacity alone is insufficient: leaves and glowstone have
+    // translucent materials for both support and spawn clearance in 1.7.10.
+    let normal_cube =
+        |id| !matches!(id, 18 | 89 | 161) && blocks::info(id).is_some_and(|b| b.opaque_cube);
     let supported = match floor {
         7 => false, // bedrock
         44 | 126 => meta & 8 != 0,
         53 | 67 | 108 | 109 | 114 | 128 | 134..=136 | 156 | 163 | 164 => meta & 4 != 0,
         78 => meta == 7,
         154 => true,
-        _ => opaque(floor),
+        _ => normal_cube(floor),
     };
     let feet = c.block(x, y, z).0;
-    supported && !super::lakes::is_liquid(feet) && !opaque(feet) && !opaque(c.block(x, y + 1, z).0)
+    supported
+        && !super::lakes::is_liquid(feet)
+        && !normal_cube(feet)
+        && !normal_cube(c.block(x, y + 1, z).0)
 }
 
 fn fleece(r: &mut JavaRandom) -> i8 {
@@ -289,6 +295,114 @@ mod tests {
         assert_eq!(creatures(FOREST as u8).last().unwrap().id, "Wolf");
         assert_eq!(creatures(132).len(), 4);
         assert_eq!(creatures(129).last().unwrap().id, "EntityHorse");
+    }
+
+    const ANIMALS: &str = include_str!("../../../data/animals-1.7.10.txt");
+
+    #[test]
+    fn animal_surfaces_match_java() {
+        let mut c = Columns::with_options(12345, false, true);
+        c.generate(0, 0);
+        let mut probes = 0;
+        let mut differences = Vec::new();
+        for row in ANIMALS.lines().filter(|s| s.starts_with("surface ")) {
+            let mut fields = row.split_whitespace().skip(1);
+            let id = fields.next().unwrap().parse::<u16>().unwrap();
+            let meta = fields.next().unwrap().parse::<u8>().unwrap();
+            for (layer, expected) in fields.next().unwrap().chars().enumerate() {
+                if expected == '-' {
+                    continue;
+                }
+                for y in 159..=161 {
+                    c.set(4, y, 4, if y == 159 { 2 } else { 0 }, 0);
+                }
+                c.set(4, 159 + layer as i32, 4, id, meta);
+                if can_spawn(&mut c, 4, 160, 4) != (expected == '1') {
+                    differences.push((id, meta, layer, expected));
+                }
+                probes += 1;
+            }
+        }
+        assert!(differences.is_empty(), "{differences:?}");
+        assert_eq!(probes, 39 * 4 * 3);
+    }
+
+    #[test]
+    fn initial_herds_match_java_on_grass() {
+        use std::fmt::Write;
+        let mut blocks = vec![0; 65536];
+        for column in blocks.chunks_exact_mut(256) {
+            column[159] = 2;
+        }
+        let mut biomes = HashSet::new();
+        let mut runs = 0;
+        for row in ANIMALS.lines().filter(|s| !s.starts_with("surface ")) {
+            let mut fields = row.split_whitespace();
+            let kind = fields.next().unwrap();
+            let biome = fields.next().unwrap().parse::<u8>().unwrap();
+            let mut actual = format!("{kind} {biome}");
+            if kind == "biome" {
+                assert!(biomes.insert(biome));
+                for entry in creatures(biome) {
+                    write!(
+                        actual,
+                        " {}:{}:{}:{}",
+                        entry.id, entry.weight, entry.min, entry.max
+                    )
+                    .unwrap();
+                }
+            } else {
+                assert_eq!(kind, "spawn");
+                let seed = fields.next().unwrap().parse::<i64>().unwrap();
+                let mut c = Columns::with_options(seed, false, true);
+                for x in 0..2 {
+                    for z in 0..2 {
+                        c.chunks.insert(
+                            (x, z),
+                            Chunk::generated(
+                                Dimension::Overworld,
+                                x,
+                                z,
+                                &blocks,
+                                &vec![0; 65536],
+                                [biome; 256],
+                            ),
+                        );
+                    }
+                }
+                let mut placement = JavaRandom::new(4096);
+                populate(&mut c, &mut placement, 0, 0, biome);
+                write!(actual, " {seed} {}", placement.next_long()).unwrap();
+                let mut animals = Vec::new();
+                for chunk in c.chunks.values() {
+                    let Value::List(entries) = &chunk.level_rest["Entities"] else {
+                        panic!()
+                    };
+                    for mob in entries {
+                        let Value::Compound(tag) = mob else { panic!() };
+                        let Value::String(id) = &tag["id"] else {
+                            panic!()
+                        };
+                        let Value::List(pos) = &tag["Pos"] else {
+                            panic!()
+                        };
+                        let [Value::Double(x), Value::Double(y), Value::Double(z)] = pos.as_slice()
+                        else {
+                            panic!()
+                        };
+                        animals.push(format!("{id}:{x:?}:{y:?}:{z:?}"));
+                    }
+                }
+                animals.sort();
+                for animal in animals {
+                    write!(actual, " {animal}").unwrap();
+                }
+                runs += 1;
+            }
+            assert_eq!(actual, row);
+        }
+        assert_eq!(biomes.len(), 59);
+        assert_eq!(runs, biomes.len() + 10);
     }
 
     fn flat_run(floor: u16) -> Vec<Value> {

@@ -77,6 +77,10 @@ public class Oracle1710 extends ahb {
     }
 
     static void run(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("animals")) {
+            animalCases();
+            return;
+        }
         if (args.length == 1 && args[0].equals("rails")) {
             railCases();
             return;
@@ -360,6 +364,84 @@ public class Oracle1710 extends ahb {
             for (int j = 0; j < enchants.c(); j++)
                 row.append("+").append(enchants.b(j).f("id")).append(":").append(enchants.b(j).f("lvl"));
         }
+    }
+
+    // Control the placement and world streams separately. Compare the public
+    // world-generation spawner, not the later tick-based mob spawner.
+    static void animalCases() throws Exception {
+        Class.forName("kl").getMethod("b").invoke(null);
+        Path dir = Files.createTempDirectory("ferrite-animals-");
+        Oracle1710 world = new Oracle1710(new ayq(dir.toFile(), "animals", false),
+                new ahj(12345L, ahk.b, false, false, ahm.b));
+        world.y = true;
+        world.store.loadOnProvide = false;
+        for (int x = 0; x <= 1; x++) for (int z = 0; z <= 1; z++) world.store.raw(x, z);
+        for (int x = 8; x < 24; x++) for (int z = 8; z < 24; z++)
+            world.d(x, 159, z, aji.e(2), 0, 2);
+        // Probe the placement predicate independently of the height lookup.
+        for (int id : new int[]{0, 1, 2, 7, 8, 9, 10, 11, 12, 17, 18, 20, 31, 32, 37, 39,
+                44, 53, 60, 78, 79, 80, 81, 85, 86, 89, 95, 99, 100, 103, 106, 110, 111,
+                126, 154, 161, 162, 163, 174}) {
+            if (aji.e(id) == null) continue;
+            for (int meta : new int[]{0, 4, 7, 8}) {
+                StringBuilder allowed = new StringBuilder();
+                for (int layer = 0; layer < 3; layer++) {
+                    world.d(4, 161, 4, aji.e(0), 0, 2);
+                    world.d(4, 160, 4, aji.e(0), 0, 2);
+                    world.d(4, 159, 4, aji.e(2), 0, 2);
+                    world.d(4, 159 + layer, 4, aji.e(id), meta, 2);
+                    if (aji.b(world.a(4, 159 + layer, 4)) != id) allowed.append('-');
+                    else allowed.append(aho.a(sx.b, world, 4, 160, 4) ? '1' : '0');
+                }
+                System.out.println("surface " + id + " " + meta + " " + allowed);
+            }
+        }
+        // Registry slot 161 aliases the biome object with internal ID 160.
+        for (int slot = 0; slot < ahu.n().length; slot++) {
+            ahu biome = ahu.n()[slot];
+            if (biome == null || slot == 8 || slot == 9) continue;
+            StringBuilder list = new StringBuilder("biome ").append(slot);
+            for (Object value : biome.a(sx.b)) {
+                ahx entry = (ahx)value;
+                String name = null;
+                for (int id = 1; id < 256; id++) if (sg.a(id) == entry.b) name = sg.b(id);
+                if (name == null) throw new IllegalStateException(entry.toString());
+                list.append(' ').append(name).append(':').append(entry.a).append(':')
+                    .append(entry.c).append(':').append(entry.d);
+            }
+            System.out.println(list);
+            animalRun(world, biome, slot, 12345L);
+            // Pick a world seed for each possible weighted outcome in these
+            // lists, including low-frequency wolves and horses.
+            if (slot == 1 || slot == 5) {
+                int total = 0;
+                for (Object value : biome.a(sx.b)) total += ((ahx)value).a;
+                int first = 0;
+                for (Object value : biome.a(sx.b)) {
+                    long seed = 0;
+                    while (new java.util.Random(seed ^ 0x616e696d616cL).nextInt(total) != first) seed++;
+                    animalRun(world, biome, slot, seed);
+                    first += ((ahx)value).a;
+                }
+            }
+        }
+    }
+
+    static void animalRun(Oracle1710 world, ahu biome, int slot, long seed) {
+        int start = world.e.size();
+        world.s.setSeed(seed ^ 0x616e696d616cL);
+        java.util.Random placement = new java.util.Random(4096);
+        aho.a(world, biome, 8, 8, 16, 16, placement);
+        java.util.List<String> animals = new java.util.ArrayList<>();
+        for (int i = start; i < world.e.size(); i++) {
+            dh tag = new dh();
+            if (!((sa)world.e.get(i)).d(tag)) throw new IllegalStateException("missing animal NBT");
+            dq pos = tag.c("Pos", 6);
+            animals.add(tag.j("id") + ":" + pos.d(0) + ":" + pos.d(1) + ":" + pos.d(2));
+        }
+        java.util.Collections.sort(animals);
+        System.out.println("spawn " + slot + " " + seed + " " + placement.nextLong()
+                + (animals.isEmpty() ? "" : " " + String.join(" ", animals)));
     }
 
     // Place a crossing in every order. Record shapes after each prefix too,

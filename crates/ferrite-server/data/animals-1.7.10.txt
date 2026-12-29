@@ -1,0 +1,284 @@
+surface 0 0 011
+surface 0 4 011
+surface 0 7 011
+surface 0 8 011
+surface 1 0 100
+surface 1 4 100
+surface 1 7 100
+surface 1 8 100
+surface 2 0 100
+surface 2 4 100
+surface 2 7 100
+surface 2 8 100
+surface 7 0 000
+surface 7 4 000
+surface 7 7 000
+surface 7 8 000
+surface 8 0 001
+surface 8 4 001
+surface 8 7 001
+surface 8 8 001
+surface 9 0 001
+surface 9 4 001
+surface 9 7 001
+surface 9 8 001
+surface 10 0 001
+surface 10 4 001
+surface 10 7 001
+surface 10 8 001
+surface 11 0 001
+surface 11 4 001
+surface 11 7 001
+surface 11 8 001
+surface 12 0 100
+surface 12 4 100
+surface 12 7 100
+surface 12 8 100
+surface 17 0 100
+surface 17 4 100
+surface 17 7 100
+surface 17 8 100
+surface 18 0 011
+surface 18 4 011
+surface 18 7 011
+surface 18 8 011
+surface 20 0 011
+surface 20 4 011
+surface 20 7 011
+surface 20 8 011
+surface 31 0 011
+surface 31 4 011
+surface 31 7 011
+surface 31 8 011
+surface 32 0 011
+surface 32 4 011
+surface 32 7 011
+surface 32 8 011
+surface 37 0 011
+surface 37 4 011
+surface 37 7 011
+surface 37 8 011
+surface 39 0 011
+surface 39 4 011
+surface 39 7 011
+surface 39 8 011
+surface 44 0 011
+surface 44 4 011
+surface 44 7 011
+surface 44 8 111
+surface 53 0 011
+surface 53 4 111
+surface 53 7 111
+surface 53 8 011
+surface 60 0 011
+surface 60 4 011
+surface 60 7 011
+surface 60 8 011
+surface 78 0 011
+surface 78 4 011
+surface 78 7 111
+surface 78 8 011
+surface 79 0 011
+surface 79 4 011
+surface 79 7 011
+surface 79 8 011
+surface 80 0 100
+surface 80 4 100
+surface 80 7 100
+surface 80 8 100
+surface 81 0 011
+surface 81 4 011
+surface 81 7 011
+surface 81 8 011
+surface 85 0 011
+surface 85 4 011
+surface 85 7 011
+surface 85 8 011
+surface 86 0 100
+surface 86 4 100
+surface 86 7 100
+surface 86 8 100
+surface 89 0 011
+surface 89 4 011
+surface 89 7 011
+surface 89 8 011
+surface 95 0 011
+surface 95 4 011
+surface 95 7 011
+surface 95 8 011
+surface 99 0 100
+surface 99 4 100
+surface 99 7 100
+surface 99 8 100
+surface 100 0 100
+surface 100 4 100
+surface 100 7 100
+surface 100 8 100
+surface 103 0 100
+surface 103 4 100
+surface 103 7 100
+surface 103 8 100
+surface 106 0 011
+surface 106 4 011
+surface 106 7 011
+surface 106 8 011
+surface 110 0 100
+surface 110 4 100
+surface 110 7 100
+surface 110 8 100
+surface 111 0 011
+surface 111 4 011
+surface 111 7 011
+surface 111 8 011
+surface 126 0 011
+surface 126 4 011
+surface 126 7 011
+surface 126 8 111
+surface 154 0 111
+surface 154 4 111
+surface 154 7 111
+surface 154 8 111
+surface 161 0 011
+surface 161 4 011
+surface 161 7 011
+surface 161 8 011
+surface 162 0 100
+surface 162 4 100
+surface 162 7 100
+surface 162 8 100
+surface 163 0 011
+surface 163 4 111
+surface 163 7 111
+surface 163 8 011
+surface 174 0 100
+surface 174 4 100
+surface 174 7 100
+surface 174 8 100
+biome 0
+spawn 0 12345 1805805761979175391
+biome 1 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:5:2:6
+spawn 1 12345 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+spawn 1 12 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+spawn 1 72 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+spawn 1 55 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+spawn 1 34 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+spawn 1 20 1482684440936030072 EntityHorse:20.5:160.0:13.5 EntityHorse:21.5:160.0:11.5 EntityHorse:21.5:160.0:13.5 EntityHorse:21.5:160.0:13.5 EntityHorse:22.5:160.0:13.5 EntityHorse:23.5:160.0:16.5 Sheep:15.5:160.0:17.5 Sheep:18.5:160.0:17.5 Sheep:18.5:160.0:19.5 Sheep:20.5:160.0:18.5
+biome 2
+spawn 2 12345 1805805761979175391
+biome 3 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 3 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 4 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:5:4:4
+spawn 4 12345 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+biome 5 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 5 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+spawn 5 161 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+spawn 5 12 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+spawn 5 23 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+spawn 5 30 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+spawn 5 1 -6151924355282329736 Wolf:20.5:160.0:13.5 Wolf:21.5:160.0:11.5 Wolf:21.5:160.0:13.5 Wolf:22.5:160.0:13.5
+biome 6 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 6 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 7
+spawn 7 12345 1805805761979175391
+biome 10
+spawn 10 12345 1805805761979175391
+biome 11
+spawn 11 12345 1805805761979175391
+biome 12
+spawn 12 12345 1805805761979175391
+biome 13
+spawn 13 12345 1805805761979175391
+biome 14 MushroomCow:8:4:8
+spawn 14 12345 -4647895349205074857 MushroomCow:15.5:160.0:13.5 MushroomCow:19.5:160.0:13.5 MushroomCow:20.5:160.0:13.5 MushroomCow:21.5:160.0:11.5 MushroomCow:21.5:160.0:13.5 MushroomCow:21.5:160.0:13.5 MushroomCow:22.5:160.0:13.5 MushroomCow:23.5:160.0:16.5
+biome 15 MushroomCow:8:4:8
+spawn 15 12345 -4647895349205074857 MushroomCow:15.5:160.0:13.5 MushroomCow:19.5:160.0:13.5 MushroomCow:20.5:160.0:13.5 MushroomCow:21.5:160.0:11.5 MushroomCow:21.5:160.0:13.5 MushroomCow:21.5:160.0:13.5 MushroomCow:22.5:160.0:13.5 MushroomCow:23.5:160.0:16.5
+biome 16
+spawn 16 12345 1805805761979175391
+biome 17
+spawn 17 12345 1805805761979175391
+biome 18 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:5:4:4
+spawn 18 12345 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+biome 19 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 19 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 20 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 20 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 21 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Chicken:10:4:4
+spawn 21 12345 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+biome 22 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Chicken:10:4:4
+spawn 22 12345 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+biome 23 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Chicken:10:4:4
+spawn 23 12345 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+biome 24
+spawn 24 12345 1805805761979175391
+biome 25
+spawn 25 12345 1805805761979175391
+biome 26
+spawn 26 12345 1805805761979175391
+biome 27 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 27 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 28 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 28 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 29 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 29 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 30 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 30 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 31 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 31 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 32 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 32 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 33 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 33 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 34 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 34 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 35 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:1:2:6
+spawn 35 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 36 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:1:2:6
+spawn 36 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 37
+spawn 37 12345 1805805761979175391
+biome 38
+spawn 38 12345 1805805761979175391
+biome 39
+spawn 39 12345 1805805761979175391
+biome 129 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:5:2:6
+spawn 129 12345 -6151924355282329736 Pig:20.5:160.0:13.5 Pig:21.5:160.0:11.5 Pig:21.5:160.0:13.5 Pig:22.5:160.0:13.5
+biome 130
+spawn 130 12345 1805805761979175391
+biome 131 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 131 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 132 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 132 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 133 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 133 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 134 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 134 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 140
+spawn 140 12345 1805805761979175391
+biome 149 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Chicken:10:4:4
+spawn 149 12345 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+biome 151 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Chicken:10:4:4
+spawn 151 12345 -6151924355282329736 Chicken:20.5:160.0:13.5 Chicken:21.5:160.0:11.5 Chicken:21.5:160.0:13.5 Chicken:22.5:160.0:13.5
+biome 155 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 155 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 156 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 156 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 157 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 157 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 158 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 158 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 160 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 160 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 161 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 Wolf:8:4:4
+spawn 161 12345 -6151924355282329736 Sheep:20.5:160.0:13.5 Sheep:21.5:160.0:11.5 Sheep:21.5:160.0:13.5 Sheep:22.5:160.0:13.5
+biome 162 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4
+spawn 162 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 163 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:1:2:6
+spawn 163 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 164 Sheep:12:4:4 Pig:10:4:4 Chicken:10:4:4 Cow:8:4:4 EntityHorse:1:2:6
+spawn 164 12345 -6151924355282329736 Cow:20.5:160.0:13.5 Cow:21.5:160.0:11.5 Cow:21.5:160.0:13.5 Cow:22.5:160.0:13.5
+biome 165
+spawn 165 12345 1805805761979175391
+biome 166
+spawn 166 12345 1805805761979175391
+biome 167
+spawn 167 12345 1805805761979175391
