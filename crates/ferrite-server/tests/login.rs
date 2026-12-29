@@ -52,11 +52,15 @@ fn offline_login_reaches_play_like_vanilla() {
     assert_eq!(uuid.len(), 36);
     assert_eq!(&uuid[14..15], "3");
 
-    // Same order as vanilla: Join Game first, then spawn and position.
+    // Same order as vanilla: Join Game first, then spawn, the clock (a
+    // new world's: age and time of day 0) and position.
     let join = session.next().unwrap();
     assert_eq!(join.id, JOIN_GAME_ID);
     assert_eq!(join.payload[..4], 0i32.to_be_bytes(), "first entity id");
     assert_eq!(session.next().unwrap().id, SPAWN_POSITION_ID);
+    let time = session.next().unwrap();
+    assert_eq!(time.id, 0x03, "Time Update");
+    assert_eq!(time.payload.len(), 16);
     let position = session.next().unwrap();
     assert_eq!(position.id, PLAYER_POSITION_AND_LOOK_ID);
     assert_eq!(position.payload.len() + 1, 34);

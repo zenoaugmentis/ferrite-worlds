@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +15,47 @@ pub struct ChunkKey {
     pub x: i32,
     pub z: i32,
 }
+
+/// A fast hasher for chunk keys: the light engine (D13) looks chunks up
+/// tens of thousands of times a tick, and keys are three small integers
+/// the server makes itself, so a strong hash buys nothing here.
+#[derive(Default)]
+pub struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_i32(&mut self, n: i32) {
+        self.write_u64(u64::from(n as u32));
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        self.write_u64(n as u64);
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        // FxHash's step.
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type KeyMap<V> = HashMap<ChunkKey, V, BuildHasherDefault<KeyHasher>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestStatus {
@@ -108,7 +149,7 @@ pub struct ChunkLoader {
     written: Receiver<WriteResult>,
     unsaved: HashMap<ChunkKey, Unsaved>,
     next_write: u64,
-    entries: HashMap<ChunkKey, Entry>,
+    entries: KeyMap<Entry>,
     capacity: usize,
     outstanding: usize,
     next_id: u64,
@@ -226,7 +267,7 @@ impl ChunkLoader {
             written,
             unsaved: HashMap::new(),
             next_write: 0,
-            entries: HashMap::new(),
+            entries: KeyMap::default(),
             capacity,
             outstanding: 0,
             next_id: 0,
@@ -430,9 +471,12 @@ impl ChunkLoader {
         self.entries.remove(&key);
     }
 
-    pub fn publish_ready(&mut self, budget: usize) {
+    /// Takes up to `budget` finished reads; returns the chunks that became
+    /// loaded.
+    pub fn publish_ready(&mut self, budget: usize) -> Vec<ChunkKey> {
         let now = Instant::now();
         let mut published = 0;
+        let mut loaded = Vec::new();
         while published < budget {
             let (completion, delayed) =
                 if let Some(index) = self.held.iter().position(|(at, _)| *at <= now) {
@@ -469,11 +513,15 @@ impl ChunkLoader {
                 }
             }
             entry.state = match completion.result {
-                Ok(Some(chunk)) => ChunkState::Ready(Arc::new(chunk)),
+                Ok(Some(chunk)) => {
+                    loaded.push(key);
+                    ChunkState::Ready(Arc::new(chunk))
+                }
                 Ok(None) => ChunkState::Missing,
                 Err(error) => ChunkState::Failed(error),
             };
         }
+        loaded
     }
 }
 
@@ -506,6 +554,9 @@ mod tests {
             dimension: key.dimension,
             terrain_populated: true,
             light_populated: true,
+            light: crate::world::light::ChunkLight::new([0; 256]),
+            tile_ticks: Vec::new(),
+            stored_tile_ticks: false,
             level_rest: Default::default(),
             root_rest: Default::default(),
         }

@@ -111,6 +111,8 @@ impl Session {
         let (spawn_x, spawn_y, spawn_z) = settings.level.spawn;
         let mut opening = join.encode();
         opening.extend(play::encode_spawn_position(spawn_x, spawn_y, spawn_z));
+        // updateTimeAndWeatherForPlayer: the clock comes before the position.
+        opening.extend(shared.clock.frame());
         self.write(&opening).await?;
         let _ = shared.world.send(WorldRequest::Join {
             session: self.joined.session,

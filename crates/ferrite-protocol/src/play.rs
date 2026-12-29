@@ -7,6 +7,8 @@ use crate::{DecodeError, PayloadReader, PayloadWriter, encode_frame, write_json_
 /// S→C and C→S Keep Alive (one Int).
 pub const KEEP_ALIVE_ID: i32 = 0x00;
 pub const JOIN_GAME_ID: i32 = 0x01;
+pub const TIME_UPDATE_ID: i32 = 0x03;
+pub const SOUND_EFFECT_ID: i32 = 0x29;
 pub const SPAWN_POSITION_ID: i32 = 0x05;
 pub const PLAYER_POSITION_AND_LOOK_ID: i32 = 0x08;
 pub const CHUNK_DATA_ID: i32 = 0x21;
@@ -189,6 +191,37 @@ impl JoinGame {
             .into_bytes();
         encode_frame(JOIN_GAME_ID, &payload)
     }
+}
+
+/// S→C `0x03` Time Update: the world age and the time of day. A clock
+/// that stands still (`doDaylightCycle` false) goes as a negative time of
+/// day, -1 for 0, as vanilla's `S03PacketTimeUpdate` sends it.
+pub fn encode_time_update(world_age: i64, time_of_day: i64, daylight_cycle: bool) -> Vec<u8> {
+    let time_of_day = match (daylight_cycle, time_of_day) {
+        (true, time) => time,
+        (false, 0) => -1,
+        (false, time) => -time,
+    };
+    let payload = PayloadWriter::new()
+        .long(world_age)
+        .long(time_of_day)
+        .into_bytes();
+    encode_frame(TIME_UPDATE_ID, &payload)
+}
+
+/// S→C `0x29` Sound Effect: a named sound at a point. Coordinates go as
+/// eighths of a block, pitch as `pitch * 63` in 0..=255, as vanilla's
+/// `S29PacketSoundEffect` writes them.
+pub fn encode_sound_effect(name: &str, x: f64, y: f64, z: f64, volume: f32, pitch: f32) -> Vec<u8> {
+    let payload = PayloadWriter::new()
+        .string(name)
+        .int((x * 8.0) as i32)
+        .int((y * 8.0) as i32)
+        .int((z * 8.0) as i32)
+        .float(volume)
+        .unsigned_byte(((pitch * 63.0) as i32).clamp(0, 255) as u8)
+        .into_bytes();
+    encode_frame(SOUND_EFFECT_ID, &payload)
 }
 
 /// S→C `0x05` Spawn Position: the compass target, in block coordinates.
@@ -407,5 +440,15 @@ mod tests {
         assert_eq!(frame[1], 0x40);
         assert_eq!(&frame[3..], b"\"You logged in from another location\"");
         assert_eq!(body_len(&encode_spawn_position(1, 2, 3)), 13);
+        let time = encode_time_update(24_000, 6000, true);
+        assert_eq!(body_len(&time), 17);
+        assert_eq!(
+            &time[time.len() - 16..],
+            [0, 0, 0, 0, 0, 0, 0x5d, 0xc0, 0, 0, 0, 0, 0, 0, 0x17, 0x70]
+        );
+        let still = encode_time_update(1, 6000, false);
+        assert_eq!(&still[still.len() - 8..], (-6000_i64).to_be_bytes());
+        let still = encode_time_update(1, 0, false);
+        assert_eq!(&still[still.len() - 8..], (-1_i64).to_be_bytes());
     }
 }

@@ -47,6 +47,8 @@ pub struct Shared {
     pub world_settings: WorldSettings,
     /// Requests to the world thread (placement and chunks).
     pub world: crate::game::WorldSender,
+    /// The world's clock, for joining players (D13).
+    pub clock: Arc<crate::game::Clock>,
     /// Becomes `true` when the server stops.
     pub shutdown: watch::Receiver<bool>,
 }

@@ -1,12 +1,14 @@
 pub mod blocks;
 pub mod collision;
 pub mod interact;
+pub mod light;
 pub mod loading;
 pub mod movement;
 pub mod player_data;
 mod region;
 pub mod spawn;
 pub mod tick;
+pub mod ticks;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -98,8 +100,22 @@ impl WorldReader {
             Some(Value::Int(value)) => *value,
             _ => default,
         };
+        let long = |name: &str| match data.and_then(|data| data.get(name)) {
+            Some(Value::Long(value)) => *value,
+            _ => 0,
+        };
+        // Game rules are strings; anything but "false" counts as on, as
+        // vanilla's GameRules.getGameRuleBooleanValue reads them.
+        let daylight_cycle = !matches!(
+            data.and_then(|data| data.get("GameRules")),
+            Some(Value::Compound(rules)) if rules.get("doDaylightCycle") == Some(&Value::String("false".into()))
+        );
         LevelInfo {
             spawn: (int("SpawnX", 0), int("SpawnY", 64), int("SpawnZ", 0)),
+            time: long("Time"),
+            day_time: long("DayTime"),
+            daylight_cycle,
+            seed: long("RandomSeed"),
             game_type: int("GameType", 0),
             generator_name: match data.and_then(|data| data.get("generatorName")) {
                 Some(Value::String(name)) => name.clone(),
@@ -123,6 +139,60 @@ pub struct LevelInfo {
     /// The level type Join Game reports: `default`, `flat`, `largeBiomes`, …
     pub generator_name: String,
     pub hardcore: bool,
+    /// World age in ticks (`Time`), D13.
+    pub time: i64,
+    /// Time of day (`DayTime`), D13.
+    pub day_time: i64,
+    /// The `doDaylightCycle` game rule.
+    pub daylight_cycle: bool,
+    /// `RandomSeed`: seeds this server's random draws of the tick (D13).
+    pub seed: i64,
+}
+
+/// Writes the world's clock into `level.dat` as vanilla's `saveLevel`
+/// does: `Time`, `DayTime` and `LastPlayed` change, every other tag stays.
+/// The file goes to `level.dat_new` first; the previous one is kept as
+/// `level.dat_old`. A world without `level.dat` is left without one.
+pub fn save_level_time(dir: &Path, time: i64, day_time: i64) -> io::Result<()> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let path = dir.join("level.dat");
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(with_path(&path, error)),
+    };
+    let mut root =
+        decode_root(&region::read_level(file)?).map_err(|error| with_path(&path, error))?;
+    let Some(Value::Compound(data)) = root.get_mut("Data") else {
+        return Err(with_path(
+            &path,
+            invalid_data("level.dat has no Data compound"),
+        ));
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    data.insert("Time".into(), Value::Long(time));
+    data.insert("DayTime".into(), Value::Long(day_time));
+    data.insert("LastPlayed".into(), Value::Long(now));
+    let nbt = fastnbt::to_bytes(&root).map_err(io::Error::other)?;
+    let new = dir.join("level.dat_new");
+    let old = dir.join("level.dat_old");
+    let write = || -> io::Result<()> {
+        let mut gzip = GzEncoder::new(File::create(&new)?, Compression::default());
+        gzip.write_all(&nbt)?;
+        gzip.finish()?.sync_all()?;
+        match std::fs::remove_file(&old) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        std::fs::rename(&path, &old)?;
+        std::fs::rename(&new, &path)
+    };
+    write().map_err(|error| with_path(&path, error))
 }
 
 impl WorldReader {
@@ -206,6 +276,14 @@ pub struct Chunk {
     dimension: Dimension,
     terrain_populated: bool,
     light_populated: bool,
+    /// The height map and the rest of vanilla's light state (D13).
+    light: light::ChunkLight,
+    /// `TileTicks`: as read, until the world takes them into its queue;
+    /// as the queue has them, once the world refreshes them for a write.
+    tile_ticks: Vec<ticks::TileTick>,
+    /// The chunk's file has a `TileTicks` list (vanilla writes none when
+    /// there are no updates).
+    stored_tile_ticks: bool,
     /// Every other tag of `Level` (entities, tile entities, HeightMap,
     /// tags of mods…) and of the root, written back unchanged (D10).
     level_rest: Compound,
@@ -256,15 +334,43 @@ impl Chunk {
         let biomes = byte_array(level.remove("Biomes"), "Biomes")?;
         // A missing flag reads as 0, as in vanilla's NBT getBoolean.
         let flag = |name: &str| matches!(level.get(name), Some(Value::Byte(value)) if *value != 0);
-        Ok(Self {
+        let terrain_populated = flag("TerrainPopulated");
+        let light_populated = flag("LightPopulated");
+        let stored_tile_ticks = level.contains_key("TileTicks");
+        let tile_ticks = match level.remove("TileTicks") {
+            Some(Value::List(list)) => list.iter().filter_map(tile_tick).collect(),
+            _ => Vec::new(),
+        };
+        let stored_heights = match level.remove("HeightMap") {
+            Some(Value::IntArray(heights)) if heights.len() == 256 => {
+                Some(std::array::from_fn(|i| heights[i]))
+            }
+            _ => None,
+        };
+        let mut chunk = Self {
             sections,
             biomes,
             dimension,
-            terrain_populated: flag("TerrainPopulated"),
-            light_populated: flag("LightPopulated"),
+            terrain_populated,
+            light_populated,
+            light: light::ChunkLight::new(stored_heights.unwrap_or([0; 256])),
+            tile_ticks,
+            stored_tile_ticks,
             level_rest: level,
             root_rest: root,
-        })
+        };
+        if stored_heights.is_none() {
+            // Vanilla reads a missing HeightMap as empty and fails on the
+            // first light update; this server computes it instead.
+            chunk.light.heights = std::array::from_fn(|i| {
+                let (x, z) = ((i % 16) as i32, (i / 16) as i32);
+                (0..256)
+                    .rev()
+                    .find(|&y| blocks::opacity(chunk.block_id(x, y, z)) != 0)
+                    .map_or(0, |y| y + 1)
+            });
+        }
+        Ok(chunk)
     }
 
     /// The chunk as uncompressed NBT for its region file: the tags read
@@ -281,23 +387,49 @@ impl Chunk {
         if let Some(biomes) = &self.biomes {
             level.insert("Biomes".into(), byte_value(biomes));
         }
+        level.insert(
+            "HeightMap".into(),
+            Value::IntArray(fastnbt::IntArray::new(self.light.heights.to_vec())),
+        );
+        level.insert(
+            "LightPopulated".into(),
+            Value::Byte(i8::from(self.light_populated)),
+        );
+        if !self.tile_ticks.is_empty() {
+            let list = self.tile_ticks.iter().map(|tick| {
+                Value::Compound(Compound::from([
+                    ("i".to_string(), Value::Int(i32::from(tick.block))),
+                    ("x".to_string(), Value::Int(tick.x)),
+                    ("y".to_string(), Value::Int(tick.y)),
+                    ("z".to_string(), Value::Int(tick.z)),
+                    ("t".to_string(), Value::Int(tick.t)),
+                    ("p".to_string(), Value::Int(tick.p)),
+                ]))
+            });
+            level.insert("TileTicks".into(), Value::List(list.collect()));
+        }
         let mut root = self.root_rest.clone();
         root.insert("Level".into(), Value::Compound(level));
         fastnbt::to_bytes(&root).map_err(|error| invalid_data(error.to_string()))
     }
 
-    /// Sets a block (local coordinates), as vanilla's `Chunk.func_150807_a`
-    /// stores it: a missing section is created (lit by the sky in the
-    /// Overworld), IDs above 255 get an Add array. Light and the height
-    /// map are the caller's (see [`Chunk::set_light`], [`Chunk::update_height`]).
+    /// Stores a block (local coordinates), as vanilla's `Chunk.func_150807_a`
+    /// does: a missing section is created for a block other than air (with
+    /// sky light 0, as vanilla's `ExtendedBlockStorage`), IDs above 255 get
+    /// an Add array. Returns whether a section was created; `None` when
+    /// nothing was stored (air in a missing section, or bad input). Light
+    /// and the height map are [`light::Light::set_block`]'s.
     ///
     /// A new ID removes the tile entity of an old block that has one
     /// (`isBlockContainer`, or an ID vanilla does not know: a mod's block
     /// may have one), as vanilla's `removeTileEntity`; a metadata change
     /// keeps it.
-    pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> Option<()> {
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16, meta: u8) -> Option<bool> {
         let column = column_index(x, z)?;
         if !(0..256).contains(&y) || id > 4095 || meta > 15 {
+            return None;
+        }
+        if id == 0 && self.sections[(y / 16) as usize].is_none() {
             return None;
         }
         if self.block(x, y, z).is_some_and(|old| {
@@ -305,16 +437,12 @@ impl Chunk {
         }) {
             self.remove_tile_entity(x, y, z);
         }
-        let has_sky = self.dimension.has_sky();
-        let section = self.sections[(y / 16) as usize].get_or_insert_with(|| Section {
-            blocks: Box::new([0; 4096]),
-            add: None,
-            data: Box::new([0; 2048]),
-            block_light: Box::new([0; 2048]),
-            sky_light: has_sky.then(|| Box::new([0xff; 2048])),
-            rest: Compound::new(),
-        });
+        let created = self.ensure_section(y >> 4);
+        let section = self.sections[(y / 16) as usize]
+            .as_mut()
+            .expect("made above");
         let index = (y as usize % 16) * 256 + column;
+        let old = section.id_at(index);
         section.blocks[index] = (id & 0xff) as u8;
         let high = (id >> 8) as u8;
         if high != 0 || section.add.is_some() {
@@ -325,7 +453,80 @@ impl Chunk {
             );
         }
         set_nibble(&mut section.data, index, meta);
-        Some(())
+        section.random_ticking = section.random_ticking + u16::from(blocks::ticks_randomly(id))
+            - u16::from(blocks::ticks_randomly(old));
+        Some(created)
+    }
+
+    /// The `TileTicks` read from the file, for the world's queue; the
+    /// chunk keeps none until [`Chunk::set_tile_ticks`].
+    pub fn take_tile_ticks(&mut self) -> Vec<ticks::TileTick> {
+        std::mem::take(&mut self.tile_ticks)
+    }
+
+    /// The updates to write with the chunk. Whether writing would change
+    /// the file's `TileTicks`: an update is due or the old list goes.
+    pub fn set_tile_ticks(&mut self, list: Vec<ticks::TileTick>) -> bool {
+        let changes = !list.is_empty() || self.stored_tile_ticks;
+        self.stored_tile_ticks = !list.is_empty();
+        self.tile_ticks = list;
+        changes
+    }
+
+    /// Sections (by Y) holding a block that ticks randomly
+    /// (`getNeedsRandomTick`), bottom up.
+    pub fn random_tick_sections(&self) -> impl Iterator<Item = i32> + '_ {
+        (0..16).filter(|&y| self.section(y).is_some_and(|s| s.random_ticking > 0))
+    }
+
+    /// Makes section `y` if it is missing, empty and dark as vanilla's new
+    /// `ExtendedBlockStorage`. True when it was made.
+    fn ensure_section(&mut self, y: i32) -> bool {
+        let slot = &mut self.sections[y as usize];
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(Section {
+            blocks: Box::new([0; 4096]),
+            add: None,
+            data: Box::new([0; 2048]),
+            block_light: Box::new([0; 2048]),
+            sky_light: self.dimension.has_sky().then(|| Box::new([0; 2048])),
+            random_ticking: 0,
+            rest: Compound::new(),
+        });
+        true
+    }
+
+    fn section(&self, y: i32) -> Option<&Section> {
+        self.sections.get(y as usize)?.as_ref()
+    }
+
+    fn section_mut(&mut self, y: i32) -> Option<&mut Section> {
+        self.sections.get_mut(y as usize)?.as_mut()
+    }
+
+    fn has_section(&self, y: i32) -> bool {
+        self.section(y).is_some()
+    }
+
+    /// The block ID at local coordinates; air in a missing section.
+    pub fn block_id(&self, x: i32, y: i32, z: i32) -> u16 {
+        let Some(section) = self.section(y >> 4) else {
+            return 0;
+        };
+        let index = ((y & 15) << 8 | z << 4 | x) as usize;
+        u16::from(section.blocks[index]) | (u16::from(nibble(section.add.as_deref(), index)) << 8)
+    }
+
+    /// `getTopFilledSegment`: the base Y of the highest stored section.
+    fn top_filled_segment(&self) -> i32 {
+        self.top_section().map_or(0, |y| y as i32 * 16)
+    }
+
+    /// Whether the chunk was ticked as an active chunk since it was loaded.
+    pub fn ticked(&self) -> bool {
+        self.light.ticked
     }
 
     /// Drops the `TileEntities` entries of one block (local coordinates).
@@ -360,73 +561,6 @@ impl Chunk {
             (int("x"), int("y"), int("z")) == (Some(wx), Some(y), Some(wz))
         };
         entries.retain(|entry| !at(entry));
-    }
-
-    /// Sets the stored light of a block (local coordinates). Sky light is
-    /// ignored where the dimension has none; a missing section is skipped.
-    pub fn set_light(&mut self, x: i32, y: i32, z: i32, sky: u8, block: u8) {
-        let (Some(column), true) = (column_index(x, z), (0..256).contains(&y)) else {
-            return;
-        };
-        let Some(section) = &mut self.sections[(y / 16) as usize] else {
-            return;
-        };
-        let index = (y as usize % 16) * 256 + column;
-        set_nibble(&mut section.block_light, index, block.min(15));
-        if let Some(sky_light) = &mut section.sky_light {
-            set_nibble(sky_light, index, sky.min(15));
-        }
-    }
-
-    /// The stored HeightMap value of a column, if the chunk has one.
-    pub fn height(&self, x: i32, z: i32) -> Option<i32> {
-        let column = column_index(x, z)?;
-        match self.level_rest.get("HeightMap") {
-            Some(Value::IntArray(heights)) if heights.len() == 256 => Some(heights[column]),
-            _ => None,
-        }
-    }
-
-    /// Recomputes the HeightMap of one column as vanilla defines it: the Y
-    /// above the highest block whose light opacity is not 0. Returns the
-    /// old and the new value; the old one is recomputed when the chunk
-    /// stores none.
-    pub fn update_height(
-        &mut self,
-        x: i32,
-        z: i32,
-        opacity: impl Fn(u16) -> u8,
-    ) -> Option<(i32, i32)> {
-        let column = column_index(x, z)?;
-        let top = self.top_section().map_or(0, |y| y as i32 * 16 + 16);
-        let new = (0..top)
-            .rev()
-            .find(|&y| {
-                self.block(x, y, z)
-                    .is_some_and(|block| opacity(block.id) != 0)
-            })
-            .map_or(0, |y| y + 1);
-        if !matches!(self.level_rest.get("HeightMap"), Some(Value::IntArray(h)) if h.len() == 256) {
-            let heights: Vec<i32> = (0..256)
-                .map(|i| {
-                    let (cx, cz) = (i % 16, i / 16);
-                    (0..top)
-                        .rev()
-                        .find(|&y| self.block(cx, y, cz).is_some_and(|b| opacity(b.id) != 0))
-                        .map_or(0, |y| y + 1)
-                })
-                .collect();
-            self.level_rest.insert(
-                "HeightMap".into(),
-                Value::IntArray(fastnbt::IntArray::new(heights)),
-            );
-        }
-        let Some(Value::IntArray(heights)) = self.level_rest.get_mut("HeightMap") else {
-            unreachable!("inserted above");
-        };
-        let old = heights[column];
-        heights[column] = new;
-        Some((old, new))
     }
 
     /// Vanilla 1.7.10 sends a chunk to a player only once it is populated and
@@ -542,6 +676,8 @@ struct Section {
     data: Box<[u8; 2048]>,
     block_light: Box<[u8; 2048]>,
     sky_light: Option<Box<[u8; 2048]>>,
+    /// How many of its blocks tick randomly (vanilla's `tickRefCount`).
+    random_ticking: u16,
     /// Tags of the section this server does not use, kept for saving.
     rest: Compound,
 }
@@ -561,14 +697,25 @@ impl Section {
         if dimension.has_sky() && sky_light.is_none() {
             return Err(invalid_data("missing SkyLight"));
         }
-        Ok(Self {
+        let mut section = Self {
             blocks: Box::new(required_bytes(data, "Blocks")?),
             add: byte_array(data.remove("Add"), "Add")?.map(Box::new),
             data: Box::new(required_bytes(data, "Data")?),
             block_light: Box::new(required_bytes(data, "BlockLight")?),
             sky_light,
+            random_ticking: 0,
             rest: std::mem::take(data),
-        })
+        };
+        // removeInvalidBlocks counts them as the chunk is read.
+        section.random_ticking = (0..4096)
+            .filter(|&index| blocks::ticks_randomly(section.id_at(index)))
+            .count() as u16;
+        Ok(section)
+    }
+
+    /// The block ID at an index of the section's arrays.
+    fn id_at(&self, index: usize) -> u16 {
+        u16::from(self.blocks[index]) | (u16::from(nibble(self.add.as_deref(), index)) << 8)
     }
 
     fn encode(&self, y: usize) -> Value {
@@ -585,6 +732,29 @@ impl Section {
         }
         Value::Compound(data)
     }
+}
+
+/// One `TileTicks` entry, as vanilla's `getInteger` reads it: a missing
+/// or mistyped number is 0.
+fn tile_tick(value: &Value) -> Option<ticks::TileTick> {
+    let Value::Compound(tag) = value else {
+        return None;
+    };
+    let int = |name: &str| match tag.get(name) {
+        Some(Value::Int(value)) => *value,
+        Some(Value::Byte(value)) => i32::from(*value),
+        Some(Value::Short(value)) => i32::from(*value),
+        Some(Value::Long(value)) => *value as i32,
+        _ => 0,
+    };
+    Some(ticks::TileTick {
+        block: u16::try_from(int("i")).unwrap_or(0),
+        x: int("x"),
+        y: int("y"),
+        z: int("z"),
+        t: int("t"),
+        p: int("p"),
+    })
 }
 
 fn decode_root(bytes: &[u8]) -> io::Result<Compound> {
