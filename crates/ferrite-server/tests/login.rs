@@ -87,6 +87,42 @@ fn offline_login_reaches_play_like_vanilla() {
 }
 
 #[test]
+fn slow_debug_chunk_generation_still_reaches_play_and_keepalive() {
+    // Every chunk is delayed 2500 ms, past the 2 s heartbeat, so the login
+    // must survive slow world generation and still deliver the play sequence
+    // and a Keep Alive. The socket read timeout is widened to 25 s so the
+    // slow debug generation does not trip the default 5 s timeout.
+    let server = Server::start(&["--debug-chunk-delay", "2500"]);
+    let mut stream = server.connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
+    stream
+        .write_all(&[handshake(5, NextState::Login), login_start("SlowProbe")].concat())
+        .unwrap();
+    let mut session = PlayReader::new(stream);
+    let success = session.next().expect("Login Success");
+    assert_eq!(success.id, LOGIN_SUCCESS_ID);
+    let join = session.next().unwrap();
+    assert_eq!(join.id, JOIN_GAME_ID);
+    assert_eq!(session.next().unwrap().id, SPAWN_POSITION_ID);
+    let time = session.next().unwrap();
+    assert_eq!(time.id, 0x03, "Time Update");
+    assert_eq!(time.payload.len(), 16);
+    let position = session.next().unwrap();
+    assert_eq!(position.id, PLAYER_POSITION_AND_LOOK_ID);
+    assert_eq!(position.payload.len() + 1, 34);
+    // Keep Alive still arrives and is answered, keeping the session alive.
+    let keep_alive = session.until(0x00);
+    assert_eq!(keep_alive.payload.len(), 4);
+    session
+        .stream
+        .write_all(&ferrite_protocol::encode_frame(0x00, &keep_alive.payload))
+        .unwrap();
+    drop(session);
+    server.expect_log("SlowProbe left the game");
+}
+#[test]
 fn reconnect_after_leaving_and_duplicate_login() {
     let server = Server::start(&[]);
     let (mut first, uuid) = login(&server, "ReProbe");

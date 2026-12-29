@@ -764,7 +764,7 @@ impl Light {
     /// `Chunk.func_150809_p`: the first lighting of a populated chunk. It
     /// succeeds once the chunks around are loaded; then the border columns
     /// of the four neighbours are lit again (`func_150801_a`).
-    fn populate(&mut self, world: &mut impl Chunks, cx: i32, cz: i32) {
+    pub fn populate(&mut self, world: &mut impl Chunks, cx: i32, cz: i32) {
         let mut lit = true;
         if self.has_sky {
             if chunks_exist(

@@ -1,10 +1,12 @@
 pub mod blocks;
 pub mod collision;
+pub mod generator;
 pub mod interact;
 pub mod light;
 pub mod loading;
 pub mod movement;
 pub mod player_data;
+pub mod random;
 mod region;
 pub mod spawn;
 pub mod tick;
@@ -14,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fastnbt::Value;
 
@@ -89,6 +92,50 @@ impl WorldReader {
         self.level_data.as_ref()
     }
 
+    /// Initialize only an empty server directory. A missing level.dat beside
+    /// regions or backups is not evidence that the original seed was zero.
+    pub fn open_server(path: PathBuf) -> io::Result<Self> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        if std::fs::read_dir(&path)?.next().transpose()?.is_none() {
+            let data = Compound::from([
+                ("version".into(), Value::Int(19133)),
+                ("generatorName".into(), Value::String("default".into())),
+                ("generatorVersion".into(), Value::Int(1)),
+                ("RandomSeed".into(), Value::Long(0)),
+                ("SpawnY".into(), Value::Int(64)),
+                ("MapFeatures".into(), Value::Byte(1)),
+            ]);
+            let root = Compound::from([("Data".into(), Value::Compound(data))]);
+            let bytes = fastnbt::to_bytes(&root).map_err(|e| invalid_data(e.to_string()))?;
+            let file = File::create_new(path.join("level.dat"))?;
+            let mut gzip = GzEncoder::new(file, Compression::default());
+            gzip.write_all(&bytes)?;
+            gzip.finish()?.sync_all()?;
+        }
+        Self::open(path)
+    }
+
+    /// Only generate missing terrain for the supported default generator.
+    /// A new world has seed zero; for an existing world, never infer generation
+    /// settings from the fallback values used for login and ticking.
+    pub fn default_generator_seed(&self) -> Option<i64> {
+        let root = self.level_data()?;
+        let Value::Compound(data) = root.get("Data")? else {
+            return None;
+        };
+        match (
+            data.get("generatorName")?,
+            data.get("generatorVersion")?,
+            data.get("RandomSeed")?,
+        ) {
+            (Value::String(name), Value::Int(1), Value::Long(seed)) if name == "default" => {
+                Some(*seed)
+            }
+            _ => None,
+        }
+    }
+
     /// The `level.dat` fields a joining player needs. Missing fields (or a
     /// world without level.dat) fall back to a new vanilla world's values.
     pub fn level_info(&self) -> LevelInfo {
@@ -116,6 +163,10 @@ impl WorldReader {
             day_time: long("DayTime"),
             daylight_cycle,
             seed: long("RandomSeed"),
+            map_features: !matches!(
+                data.and_then(|data| data.get("MapFeatures")),
+                Some(Value::Byte(0))
+            ),
             game_type: int("GameType", 0),
             generator_name: match data.and_then(|data| data.get("generatorName")) {
                 Some(Value::String(name)) => name.clone(),
@@ -138,6 +189,8 @@ pub struct LevelInfo {
     pub game_type: i32,
     /// The level type Join Game reports: `default`, `flat`, `largeBiomes`, …
     pub generator_name: String,
+    /// MapFeatures defaults to true for worlds predating the tag.
+    pub map_features: bool,
     pub hardcore: bool,
     /// World age in ticks (`Time`), D13.
     pub time: i64,
@@ -271,7 +324,8 @@ pub struct BlockSample {
 
 #[derive(Clone)]
 pub struct Chunk {
-    sections: [Option<Section>; 16],
+    // Scratch windows share untouched terrain; first write copies one section.
+    sections: [Option<Arc<Section>>; 16],
     biomes: Option<[u8; 256]>,
     dimension: Dimension,
     terrain_populated: bool,
@@ -281,9 +335,12 @@ pub struct Chunk {
     /// `TileTicks`: as read, until the world takes them into its queue;
     /// as the queue has them, once the world refreshes them for a write.
     tile_ticks: Vec<ticks::TileTick>,
-    /// The chunk's file has a `TileTicks` list (vanilla writes none when
-    /// there are no updates).
+    /// The file contained ticks managed by the scheduler. Opaque ticks stay
+    /// in level_rest and alone never make a chunk dirty.
     stored_tile_ticks: bool,
+    /// Set on fresh terrain or completed population. The game consumes this once on publication
+    /// so save-all includes generated chunks even before the first block edit.
+    needs_initial_save: bool,
     /// Every other tag of `Level` (entities, tile entities, HeightMap,
     /// tags of mods…) and of the root, written back unchanged (D10).
     level_rest: Compound,
@@ -302,6 +359,11 @@ pub struct NetworkColumn {
 }
 
 impl Chunk {
+    /// Transfer responsibility for the first save to the world's dirty set.
+    pub fn take_initial_save(&mut self) -> bool {
+        std::mem::take(&mut self.needs_initial_save)
+    }
+
     fn decode(bytes: &[u8], dimension: Dimension, x: i32, z: i32) -> io::Result<Self> {
         let mut root = decode_root(bytes)?;
         let Some(Value::Compound(mut level)) = root.remove("Level") else {
@@ -328,7 +390,7 @@ impl Chunk {
                 if slot.is_some() {
                     return Err(invalid_data(format!("duplicate section Y={y}")));
                 }
-                *slot = Some(Section::decode(&mut data, dimension)?);
+                *slot = Some(Arc::new(Section::decode(&mut data, dimension)?));
             }
         }
         let biomes = byte_array(level.remove("Biomes"), "Biomes")?;
@@ -336,11 +398,35 @@ impl Chunk {
         let flag = |name: &str| matches!(level.get(name), Some(Value::Byte(value)) if *value != 0);
         let terrain_populated = flag("TerrainPopulated");
         let light_populated = flag("LightPopulated");
-        let stored_tile_ticks = level.contains_key("TileTicks");
-        let tile_ticks = match level.remove("TileTicks") {
-            Some(Value::List(list)) => list.iter().filter_map(tile_tick).collect(),
-            _ => Vec::new(),
-        };
+        // Avoid appending generated compounds to a non-compound list or
+        // decorating over a malformed container inventory on the next save.
+        for name in ["Entities", "TileEntities", "TileTicks"] {
+            if let Some(value) = level.get(name) {
+                let Value::List(entries) = value else {
+                    return Err(invalid_data(format!("{name} must be an NBT list")));
+                };
+                if entries.iter().any(|e| !matches!(e, Value::Compound(_))) {
+                    return Err(invalid_data(format!("{name} entries must be compounds")));
+                }
+            }
+        }
+        // The scheduler consumes unknown IDs as air and cannot carry mod NBT.
+        // Leave opaque entries in level_rest, outside the mutable vanilla queue.
+        let mut tile_ticks = Vec::new();
+        if let Some(Value::List(entries)) = level.get_mut("TileTicks") {
+            entries.retain(|entry| {
+                if let Some(tick) = tile_tick(entry) {
+                    tile_ticks.push(tick);
+                    false
+                } else {
+                    true
+                }
+            });
+            if entries.is_empty() {
+                level.remove("TileTicks");
+            }
+        }
+        let stored_tile_ticks = !tile_ticks.is_empty();
         let stored_heights = match level.remove("HeightMap") {
             Some(Value::IntArray(heights)) if heights.len() == 256 => {
                 Some(std::array::from_fn(|i| heights[i]))
@@ -356,6 +442,7 @@ impl Chunk {
             light: light::ChunkLight::new(stored_heights.unwrap_or([0; 256])),
             tile_ticks,
             stored_tile_ticks,
+            needs_initial_save: false,
             level_rest: level,
             root_rest: root,
         };
@@ -371,6 +458,58 @@ impl Chunk {
             });
         }
         Ok(chunk)
+    }
+
+    /// A chunk from the world generator (D12), as vanilla's
+    /// `new Chunk(world, blocks, metadata, x, z)` and `generateSkylightMap`
+    /// make it: a section wherever a block is not air, the biomes, the
+    /// height map and sky light; neither populated nor lit. `blocks` and
+    /// `meta` are in the generator's layout, `(x * 16 + z) * 256 + y`.
+    pub fn generated(
+        dimension: Dimension,
+        x: i32,
+        z: i32,
+        blocks: &[u16],
+        meta: &[u8],
+        biomes: [u8; 256],
+    ) -> Self {
+        let mut level = Compound::new();
+        level.insert("xPos".into(), Value::Int(x));
+        level.insert("zPos".into(), Value::Int(z));
+        level.insert("LastUpdate".into(), Value::Long(0));
+        level.insert("InhabitedTime".into(), Value::Long(0));
+        level.insert("Entities".into(), Value::List(Vec::new()));
+        level.insert("TileEntities".into(), Value::List(Vec::new()));
+        let mut chunk = Self {
+            sections: std::array::from_fn(|_| None),
+            biomes: Some(biomes),
+            dimension,
+            terrain_populated: false,
+            light_populated: false,
+            light: light::ChunkLight::new([0; 256]),
+            tile_ticks: Vec::new(),
+            stored_tile_ticks: false,
+            needs_initial_save: true,
+            level_rest: level,
+            root_rest: Compound::new(),
+        };
+        for lx in 0..16 {
+            for lz in 0..16 {
+                let column = ((lx * 16 + lz) * 256) as usize;
+                for y in 0..256 {
+                    let id = blocks[column + y as usize];
+                    if id != 0 {
+                        chunk.set_block(lx, y, lz, id, meta[column + y as usize]);
+                    }
+                }
+            }
+        }
+        chunk.generate_skylight_map(dimension.has_sky());
+        // `ChunkProviderGenerate.provideChunk` calls `resetRelightChecks`.
+        // A chunk read from disk keeps the constructor's 4096 and is not
+        // checked again.
+        chunk.reset_relight_checks();
+        chunk
     }
 
     /// The chunk as uncompressed NBT for its region file: the tags read
@@ -392,6 +531,10 @@ impl Chunk {
             Value::IntArray(fastnbt::IntArray::new(self.light.heights.to_vec())),
         );
         level.insert(
+            "TerrainPopulated".into(),
+            Value::Byte(i8::from(self.terrain_populated)),
+        );
+        level.insert(
             "LightPopulated".into(),
             Value::Byte(i8::from(self.light_populated)),
         );
@@ -406,7 +549,11 @@ impl Chunk {
                     ("p".to_string(), Value::Int(tick.p)),
                 ]))
             });
-            level.insert("TileTicks".into(), Value::List(list.collect()));
+            let mut merged: Vec<_> = list.collect();
+            if let Some(Value::List(opaque)) = level.remove("TileTicks") {
+                merged.extend(opaque);
+            }
+            level.insert("TileTicks".into(), Value::List(merged));
         }
         let mut root = self.root_rest.clone();
         root.insert("Level".into(), Value::Compound(level));
@@ -438,9 +585,7 @@ impl Chunk {
             self.remove_tile_entity(x, y, z);
         }
         let created = self.ensure_section(y >> 4);
-        let section = self.sections[(y / 16) as usize]
-            .as_mut()
-            .expect("made above");
+        let section = self.section_mut(y >> 4).expect("made above");
         let index = (y as usize % 16) * 256 + column;
         let old = section.id_at(index);
         section.blocks[index] = (id & 0xff) as u8;
@@ -486,7 +631,7 @@ impl Chunk {
         if slot.is_some() {
             return false;
         }
-        *slot = Some(Section {
+        *slot = Some(Arc::new(Section {
             blocks: Box::new([0; 4096]),
             add: None,
             data: Box::new([0; 2048]),
@@ -494,16 +639,19 @@ impl Chunk {
             sky_light: self.dimension.has_sky().then(|| Box::new([0; 2048])),
             random_ticking: 0,
             rest: Compound::new(),
-        });
+        }));
         true
     }
 
     fn section(&self, y: i32) -> Option<&Section> {
-        self.sections.get(y as usize)?.as_ref()
+        self.sections.get(y as usize)?.as_deref()
     }
 
     fn section_mut(&mut self, y: i32) -> Option<&mut Section> {
-        self.sections.get_mut(y as usize)?.as_mut()
+        self.sections
+            .get_mut(y as usize)?
+            .as_mut()
+            .map(Arc::make_mut)
     }
 
     fn has_section(&self, y: i32) -> bool {
@@ -569,6 +717,10 @@ impl Chunk {
         self.terrain_populated && self.light_populated
     }
 
+    pub fn needs_initial_light(&self) -> bool {
+        self.terrain_populated && !self.light_populated
+    }
+
     /// Y index of the highest stored section, as vanilla's getTopFilledSegment
     /// sees it (stored, even if all air). `None` for a chunk without sections.
     pub fn top_section(&self) -> Option<usize> {
@@ -585,7 +737,7 @@ impl Chunk {
             .sections
             .iter()
             .enumerate()
-            .filter_map(|(y, section)| section.as_ref().map(|section| (y, section)))
+            .filter_map(|(y, section)| section.as_deref().map(|section| (y, section)))
             .filter(|(_, section)| !section.is_empty())
             .collect();
         let mut primary_bitmap = 0;
@@ -734,26 +886,32 @@ impl Section {
     }
 }
 
-/// One `TileTicks` entry, as vanilla's `getInteger` reads it: a missing
-/// or mistyped number is 0.
+/// Only consume records the vanilla queue can represent without dropping tags.
 fn tile_tick(value: &Value) -> Option<ticks::TileTick> {
     let Value::Compound(tag) = value else {
         return None;
     };
+    if tag
+        .keys()
+        .any(|key| !matches!(key.as_str(), "i" | "x" | "y" | "z" | "t" | "p"))
+    {
+        return None;
+    }
     let int = |name: &str| match tag.get(name) {
-        Some(Value::Int(value)) => *value,
-        Some(Value::Byte(value)) => i32::from(*value),
-        Some(Value::Short(value)) => i32::from(*value),
-        Some(Value::Long(value)) => *value as i32,
-        _ => 0,
+        Some(Value::Int(value)) => Some(*value),
+        _ => None,
     };
+    let block = u16::try_from(int("i")?).ok()?;
+    if block != 0 {
+        blocks::info(block)?;
+    }
     Some(ticks::TileTick {
-        block: u16::try_from(int("i")).unwrap_or(0),
-        x: int("x"),
-        y: int("y"),
-        z: int("z"),
-        t: int("t"),
-        p: int("p"),
+        block,
+        x: int("x")?,
+        y: int("y")?,
+        z: int("z")?,
+        t: int("t")?,
+        p: if tag.contains_key("p") { int("p")? } else { 0 },
     })
 }
 
@@ -820,6 +978,48 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn generation_requires_explicit_settings() {
+        let mut world = WorldReader {
+            path: PathBuf::new(),
+            level_data: None,
+            region_locks: Default::default(),
+        };
+        assert_eq!(world.default_generator_seed(), None);
+
+        let mut existing_seed = |data: Compound| {
+            world.level_data = Some(HashMap::from([("Data".into(), Value::Compound(data))]));
+            world.default_generator_seed()
+        };
+        let mut valid = Compound::from([
+            ("version".into(), Value::Int(19133)),
+            ("generatorName".into(), Value::String("default".into())),
+            ("generatorVersion".into(), Value::Int(1)),
+            ("RandomSeed".into(), Value::Long(0)),
+        ]);
+        assert_eq!(existing_seed(valid.clone()), Some(0));
+        valid.insert("RandomSeed".into(), Value::Long(i64::MIN));
+        assert_eq!(existing_seed(valid.clone()), Some(i64::MIN));
+
+        for key in ["RandomSeed", "generatorName", "generatorVersion"] {
+            let mut data = valid.clone();
+            data.remove(key);
+            assert_eq!(existing_seed(data), None, "missing {key}");
+        }
+        for (key, value) in [
+            ("RandomSeed", Value::Int(0)),
+            ("generatorName", Value::Int(1)),
+            ("generatorName", Value::String("flat".into())),
+            ("generatorVersion", Value::Long(1)),
+            ("generatorVersion", Value::Int(0)),
+            ("generatorVersion", Value::Int(2)),
+        ] {
+            let mut data = valid.clone();
+            data.insert(key.into(), value);
+            assert_eq!(existing_seed(data), None, "unsupported {key}");
+        }
+    }
+
     fn section(y: i8) -> Value {
         let mut blocks = vec![0; 4096];
         let mut add = vec![0; 2048];
@@ -858,6 +1058,25 @@ mod tests {
             ])),
         )]))
         .unwrap()
+    }
+
+    #[test]
+    fn malformed_entity_and_tick_lists_are_rejected_before_population() {
+        for key in ["Entities", "TileEntities", "TileTicks"] {
+            for invalid in [Value::Int(1), Value::List(vec![Value::Int(2)])] {
+                let mut root = decode_root(&chunk_nbt(vec![])).unwrap();
+                let Some(Value::Compound(level)) = root.get_mut("Level") else {
+                    panic!()
+                };
+                level.insert(key.into(), invalid);
+                let bytes = fastnbt::to_bytes(&root).unwrap();
+                let err = Chunk::decode(&bytes, Dimension::Overworld, 3, -2)
+                    .err()
+                    .unwrap();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains(key));
+            }
+        }
     }
 
     #[test]

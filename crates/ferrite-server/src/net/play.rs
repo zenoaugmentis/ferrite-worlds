@@ -162,7 +162,12 @@ impl Session {
                         }
                     }
                 }
-                _ = keep_alive.tick() => {
+                // Keep Alive must not reach the client before its initial
+                // position: a slow spawn would otherwise let the first tick
+                // fire while the client has not yet logged in. Only tick once
+                // logged_in, and reset the interval on login so the first
+                // tick is a full interval after the position write.
+                _ = keep_alive.tick(), if logged_in => {
                     self.write(&play::encode_keep_alive(keep_alive_id())).await?;
                 }
                 changed = position.changed() => {
@@ -175,6 +180,10 @@ impl Session {
                     self.write(&target.encode()).await?;
                     if !logged_in {
                         logged_in = true;
+                        // The interval started before login; reset it so no
+                        // stale tick fires immediately after the first
+                        // position write.
+                        keep_alive.reset();
                         println!(
                             "{}[/{}] logged in with entity id {} at ({:?}, {:?}, {:?})",
                             self.name, self.peer, self.joined.entity_id,
