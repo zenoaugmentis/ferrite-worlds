@@ -151,6 +151,7 @@ impl Columns {
             dungeon(self, &mut random, x, y, z);
         }
         decorate(self, &mut random, origin_x, origin_z, biome);
+        super::animals::populate(self, &mut random, origin_x, origin_z, biome);
         freeze_and_snow(self, origin_x, origin_z);
     }
 }
@@ -226,6 +227,98 @@ impl PopulationWorker {
     }
 
     pub(crate) fn generate(&mut self, cx: i32, cz: i32, structures: bool) -> Chunk {
+        self.populate(cx, cz, structures, None)
+    }
+
+    /// Run decoration against the saved terrain, not a replacement column.
+    /// A cell different from the seed's raw terrain may already contain a
+    /// player's edit or neighbouring decoration. Never overwrite such cells.
+    pub(crate) fn finish(&mut self, cx: i32, cz: i32, structures: bool, mut saved: Chunk) -> Chunk {
+        use fastnbt::Value;
+        let mut scratch = saved.clone();
+        for name in ["Entities", "TileEntities"] {
+            scratch
+                .level_rest
+                .insert(name.into(), Value::List(Vec::new()));
+        }
+        scratch.generate_skylight_map(true);
+        let mut decorated = self.populate(cx, cz, structures, Some(scratch));
+        let raw = self.raw[&(cx, cz)].get().expect("reserved raw target");
+        let position = |v: &Value| match v {
+            Value::Compound(t) => match (t.get("x"), t.get("y"), t.get("z")) {
+                (Some(Value::Int(x)), Some(Value::Int(y)), Some(Value::Int(z))) => {
+                    Some((*x & 15, *y, *z & 15))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut protected = std::collections::HashSet::new();
+        if let Some(Value::List(tiles)) = saved.level_rest.get("TileEntities") {
+            protected.extend(tiles.iter().filter_map(position));
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 0..256 {
+                    let cell = |c: &Chunk| {
+                        let b = c.block(x, y, z).unwrap();
+                        (b.id, b.meta)
+                    };
+                    let before = cell(&saved);
+                    let after = cell(&decorated);
+                    if before != after && before == cell(raw) && !protected.contains(&(x, y, z)) {
+                        saved.set_block(x, y, z, after.0, after.1);
+                    }
+                }
+            }
+        }
+        for name in ["TileEntities", "Entities"] {
+            let Some(Value::List(new)) = decorated.level_rest.remove(name) else {
+                continue;
+            };
+            let mut existing = match saved.level_rest.get_mut(name) {
+                Some(Value::List(list)) => std::mem::take(list),
+                None => Vec::new(),
+                _ => continue,
+            };
+            for entry in new {
+                if name == "TileEntities" {
+                    let Some((x, y, z)) = position(&entry) else {
+                        continue;
+                    };
+                    if protected.contains(&(x, y, z))
+                        || saved.block_id(x, y, z) != decorated.block_id(x, y, z)
+                    {
+                        continue;
+                    }
+                } else if let Value::Compound(t) = &entry {
+                    let uuid = |tag: &crate::world::Compound| match (
+                        tag.get("UUIDMost"),
+                        tag.get("UUIDLeast"),
+                    ) {
+                        (Some(Value::Long(high)), Some(Value::Long(low))) => Some((*high, *low)),
+                        _ => None,
+                    };
+                    if uuid(t).is_some_and(|id| {
+                        existing
+                            .iter()
+                            .any(|old| matches!(old, Value::Compound(o) if uuid(o) == Some(id)))
+                    }) {
+                        continue;
+                    }
+                }
+                existing.push(entry);
+            }
+            saved.level_rest.insert(name.into(), Value::List(existing));
+        }
+        saved.terrain_populated = true;
+        saved.light_populated = false;
+        saved.needs_initial_save = true;
+        saved.generate_skylight_map(true);
+        saved
+    }
+
+    fn populate(&mut self, cx: i32, cz: i32, structures: bool, target: Option<Chunk>) -> Chunk {
         // Test-only phase timing, enabled by FERRITE_D12_TIMING. Every
         // measurement is compiled out of production builds via #[cfg(test)],
         // so release code carries no timing overhead at all.
@@ -252,6 +345,9 @@ impl PopulationWorker {
                 Box::new(columns.raw_chunk(x, z))
             });
             columns.chunks.insert((x, z), raw.as_ref().clone());
+        }
+        if let Some(target) = target {
+            columns.chunks.insert((cx, cz), target);
         }
         #[cfg(test)]
         let t_raw = timing.then(std::time::Instant::now);
@@ -542,6 +638,7 @@ mod tests {
                 ours.terrain_populated, record.populated,
                 "populated flag ({cx},{cz})"
             );
+            record.assert_heights(ours);
             if ours.terrain_populated {
                 populated += 1;
             }
@@ -641,6 +738,7 @@ mod tests {
         record: &oracle::Record<'_>,
     ) -> usize {
         let chunk = isolated_chunk(seed, record.cx, record.cz, structures);
+        record.assert_heights(&chunk);
         if let Ok(expected) = std::fs::read_to_string(format!("{path}.witches")) {
             assert_eq!(
                 witches(&chunk, record.cx, record.cz)
@@ -853,6 +951,42 @@ mod tests {
         a.reserve(200, 200);
         assert!(old.upgrade().is_none());
         assert_eq!(cache.index.lock().unwrap().len(), side * side);
+    }
+
+    #[test]
+    fn finish_preserves_saved_data_and_actually_decorates_raw_stone() {
+        use fastnbt::Value;
+        let mut worker = PopulationWorker::new(12345);
+        let mut stored = Columns::with_options(12345, false, true).raw_chunk(0, 0);
+        assert!(!stored.terrain_populated && !stored.light_populated);
+        stored.set_block(8, 12, 8, 3000, 7).unwrap();
+        let tile = Value::Compound(crate::world::Compound::from([
+            ("x".into(), Value::Int(8)),
+            ("y".into(), Value::Int(12)),
+            ("z".into(), Value::Int(8)),
+            ("id".into(), Value::String("ModMachine".into())),
+        ]));
+        stored
+            .level_rest
+            .insert("TileEntities".into(), Value::List(vec![tile.clone()]));
+        stored
+            .level_rest
+            .insert("CustomTag".into(), Value::Long(123));
+        let stored = Chunk::decode(&stored.encode().unwrap(), Dimension::Overworld, 0, 0).unwrap();
+        let mut done = worker.finish(0, 0, false, stored);
+        assert!(done.needs_initial_light() && done.take_initial_save());
+        let done = Chunk::decode(&done.encode().unwrap(), Dimension::Overworld, 0, 0).unwrap();
+        let block = done.block(8, 12, 8).unwrap();
+        assert_eq!((block.id, block.meta), (3000, 7));
+        assert_eq!(done.level_rest["CustomTag"], Value::Long(123));
+        assert!(
+            matches!(&done.level_rest["TileEntities"], Value::List(list) if list.contains(&tile))
+        );
+        assert!(
+            (0..16).any(
+                |x| (0..16).any(|z| (1..64).any(|y| matches!(done.block_id(x, y, z), 14..=16)))
+            )
+        );
     }
 
     #[test]

@@ -22,7 +22,7 @@ use flate2::read::ZlibDecoder;
 use flate2::write::{GzEncoder, ZlibEncoder};
 
 const VIEW: i32 = 3;
-/// Stored but TerrainPopulated = 0: vanilla does not send it.
+/// Stored but TerrainPopulated = 0: only a supported generator can finish it.
 const NOT_POPULATED: (i32, i32) = (2, 2);
 /// Not stored at all.
 const MISSING: (i32, i32) = (-3, -3);
@@ -138,6 +138,8 @@ fn write_fixture(dir: &Path, radius: i32, noisy: bool, generator: &str, missing:
             // Adventure: vanilla adds no random offset, so the test is exact.
             ("GameType".into(), Value::Int(2)),
             ("generatorName".into(), Value::String(generator.into())),
+            ("generatorVersion".into(), Value::Int(1)),
+            ("RandomSeed".into(), Value::Long(0)),
             ("hardcore".into(), Value::Byte(0)),
         ])),
     )]))
@@ -357,6 +359,25 @@ fn duplicate_login_kicks_a_session_that_stopped_reading() {
 }
 
 #[test]
+fn new_world_records_seed_but_missing_metadata_never_reseeds_regions() {
+    use ferrite_server::world::WorldReader;
+    let dir = temp_world_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let open = || {
+        WorldReader::open_server(dir.clone())
+            .unwrap()
+            .default_generator_seed()
+    };
+    assert_eq!(open(), Some(0));
+    assert_eq!(open(), Some(0));
+    fs::remove_file(dir.join("level.dat")).unwrap();
+    fs::create_dir(dir.join("region")).unwrap();
+    assert_eq!(open(), None);
+    assert!(!dir.join("level.dat").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn generated_spawn_reaches_the_client_after_lighting_and_survives_stop() {
     use ferrite_server::world::{Dimension, WorldReader};
 
@@ -365,15 +386,23 @@ fn generated_spawn_reaches_the_client_after_lighting_and_survives_stop() {
     let server = Server::start_in(dir, &["--view-distance", "3", "--io-threads", "2"]);
     // The spawn column is generated before the view is requested, so
     // lighting must wait for the surrounding stored columns to arrive.
-    let joined = read_view(&server, "D12Probe", 48, Some((0, 0)));
+    let joined = read_view(&server, "D12Probe", 49, Some((0, 0)));
     let packet = &joined.columns[&(0, 0)];
     assert_eq!(
         packet[0], 7,
         "bedrock at the bottom of the generated column"
     );
-    assert!(!joined.columns.contains_key(&NOT_POPULATED));
+    assert_eq!(joined.columns[&NOT_POPULATED][768], 2);
     let (_, dir) = server.stop_keeping_world();
     let world = WorldReader::open(&dir).unwrap();
+    let (x, z) = NOT_POPULATED;
+    let completed = world
+        .read_chunk(Dimension::Overworld, x, z)
+        .unwrap()
+        .unwrap();
+    assert!(completed.ready_for_client());
+    assert_eq!(completed.block_id(0, 3, 0), 2);
+    assert_eq!(completed.block_id(0, 32, 0), 0);
     let saved = world
         .read_chunk(Dimension::Overworld, 0, 0)
         .unwrap()

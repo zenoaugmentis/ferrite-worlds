@@ -384,6 +384,7 @@ mod tests {
         assert_eq!(dump.records.len(), (nx * nz) as usize);
         for rec in dump.records {
             let chunk = &columns.chunks[&(rec.cx, rec.cz)];
+            rec.assert_heights(chunk);
             assert_eq!(rec.biomes, chunk.biomes());
             villagers.extend(oracle::villagers(chunk, rec.cx, rec.cz));
             for i in 0..oracle::CELLS {

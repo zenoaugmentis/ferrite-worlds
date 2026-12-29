@@ -78,6 +78,11 @@ struct Request {
     id: u64,
 }
 
+struct Generation {
+    request: Request,
+    stored: Option<Box<Chunk>>,
+}
+
 /// Work for an I/O thread, done in the order it was queued. Every job of
 /// one chunk goes to the same thread, so a chunk written before it is read
 /// again is read as written (D10).
@@ -163,7 +168,7 @@ pub struct ChunkLoader {
     /// One cancellation flag and join handle per CPU worker. The flag is set
     /// on drop to stop queued generation without waiting on its backlog; the
     /// handle is joined after the disk queues and CPU senders are dropped.
-    cpu_workers: Vec<(Sender<Request>, Arc<AtomicBool>, thread::JoinHandle<()>)>,
+    cpu_workers: Vec<(Sender<Generation>, Arc<AtomicBool>, thread::JoinHandle<()>)>,
     /// Join handles for the disk threads, joined on drop after the queues are
     /// cleared so no queued write or flush is abandoned.
     disk_workers: Vec<thread::JoinHandle<()>>,
@@ -309,7 +314,7 @@ impl ChunkLoader {
             let gen_tx = make_generator
                 .as_mut()
                 .map(|make| {
-                    let (tx, rx) = mpsc::channel::<Request>();
+                    let (tx, rx) = mpsc::channel::<Generation>();
                     let mut generator = make(index);
                     let cancelled = Arc::new(AtomicBool::new(false));
                     let cancelled_thread = Arc::clone(&cancelled);
@@ -320,13 +325,16 @@ impl ChunkLoader {
                         format!("ferrite-chunk-gen-{index}")
                     };
                     let handle = thread::Builder::new().name(name).spawn(move || {
-                        for request in rx {
+                        for Generation { request, stored } in rx {
                             if cancelled.load(Ordering::Relaxed) {
                                 break;
                             }
                             let started = Instant::now();
-                            let result =
-                                generator.generate(request.key.x, request.key.z, structures);
+                            let key = request.key;
+                            let result = match stored {
+                                Some(chunk) => generator.finish(key.x, key.z, structures, *chunk),
+                                None => generator.generate(key.x, key.z, structures),
+                            };
                             let read_time = started.elapsed();
                             let completion = Completion {
                                 request,
@@ -349,17 +357,22 @@ impl ChunkLoader {
                             let started = Instant::now();
                             let result = read(request.key);
                             let read_time = started.elapsed();
-                            // A missing Overworld chunk is generated on the
-                            // CPU worker; the disk thread does not wait.
-                            if let (Ok(None), Some(gen_tx)) = (&result, &gen_tx) {
-                                if request.key.dimension == Dimension::Overworld {
+                            // Never turn a read error into a generation request.
+                            let mut result = result;
+                            if let (Ok(stored), Some(gen_tx)) = (&mut result, &gen_tx) {
+                                if request.key.dimension == Dimension::Overworld
+                                    && stored.as_ref().is_none_or(|c| !c.terrain_populated)
+                                {
                                     // If the CPU worker is gone (cancelled),
                                     // answer the request as a failure instead
                                     // of stopping the disk loop: writes and
                                     // flushes still queued must be processed.
-                                    if let Err(err) = gen_tx.send(request) {
+                                    if let Err(err) = gen_tx.send(Generation {
+                                        request,
+                                        stored: stored.take().map(Box::new),
+                                    }) {
                                         let completion = Completion {
-                                            request: err.0,
+                                            request: err.0.request,
                                             result: Err(stopped()),
                                             read_time,
                                         };
@@ -1374,9 +1387,12 @@ mod tests {
         let (sender, cancelled, handle) = loader.cpu_workers.pop().unwrap();
         cancelled.store(true, Ordering::Relaxed);
         sender
-            .send(Request {
-                key: write_key,
-                id: u64::MAX,
+            .send(Generation {
+                request: Request {
+                    key: write_key,
+                    id: u64::MAX,
+                },
+                stored: None,
             })
             .unwrap();
         handle.join().unwrap();

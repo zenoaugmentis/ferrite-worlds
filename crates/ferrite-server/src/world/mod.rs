@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fastnbt::Value;
 
@@ -89,6 +90,50 @@ impl WorldReader {
     /// The decoded root, including generator metadata and any Forge registry data.
     pub fn level_data(&self) -> Option<&HashMap<String, Value>> {
         self.level_data.as_ref()
+    }
+
+    /// Initialize only an empty server directory. A missing level.dat beside
+    /// regions or backups is not evidence that the original seed was zero.
+    pub fn open_server(path: PathBuf) -> io::Result<Self> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        if std::fs::read_dir(&path)?.next().transpose()?.is_none() {
+            let data = Compound::from([
+                ("version".into(), Value::Int(19133)),
+                ("generatorName".into(), Value::String("default".into())),
+                ("generatorVersion".into(), Value::Int(1)),
+                ("RandomSeed".into(), Value::Long(0)),
+                ("SpawnY".into(), Value::Int(64)),
+                ("MapFeatures".into(), Value::Byte(1)),
+            ]);
+            let root = Compound::from([("Data".into(), Value::Compound(data))]);
+            let bytes = fastnbt::to_bytes(&root).map_err(|e| invalid_data(e.to_string()))?;
+            let file = File::create_new(path.join("level.dat"))?;
+            let mut gzip = GzEncoder::new(file, Compression::default());
+            gzip.write_all(&bytes)?;
+            gzip.finish()?.sync_all()?;
+        }
+        Self::open(path)
+    }
+
+    /// Only generate missing terrain for the supported default generator.
+    /// A new world has seed zero; for an existing world, never infer generation
+    /// settings from the fallback values used for login and ticking.
+    pub fn default_generator_seed(&self) -> Option<i64> {
+        let root = self.level_data()?;
+        let Value::Compound(data) = root.get("Data")? else {
+            return None;
+        };
+        match (
+            data.get("generatorName")?,
+            data.get("generatorVersion")?,
+            data.get("RandomSeed")?,
+        ) {
+            (Value::String(name), Value::Int(1), Value::Long(seed)) if name == "default" => {
+                Some(*seed)
+            }
+            _ => None,
+        }
     }
 
     /// The `level.dat` fields a joining player needs. Missing fields (or a
@@ -279,7 +324,8 @@ pub struct BlockSample {
 
 #[derive(Clone)]
 pub struct Chunk {
-    sections: [Option<Section>; 16],
+    // Scratch windows share untouched terrain; first write copies one section.
+    sections: [Option<Arc<Section>>; 16],
     biomes: Option<[u8; 256]>,
     dimension: Dimension,
     terrain_populated: bool,
@@ -344,7 +390,7 @@ impl Chunk {
                 if slot.is_some() {
                     return Err(invalid_data(format!("duplicate section Y={y}")));
                 }
-                *slot = Some(Section::decode(&mut data, dimension)?);
+                *slot = Some(Arc::new(Section::decode(&mut data, dimension)?));
             }
         }
         let biomes = byte_array(level.remove("Biomes"), "Biomes")?;
@@ -511,9 +557,7 @@ impl Chunk {
             self.remove_tile_entity(x, y, z);
         }
         let created = self.ensure_section(y >> 4);
-        let section = self.sections[(y / 16) as usize]
-            .as_mut()
-            .expect("made above");
+        let section = self.section_mut(y >> 4).expect("made above");
         let index = (y as usize % 16) * 256 + column;
         let old = section.id_at(index);
         section.blocks[index] = (id & 0xff) as u8;
@@ -559,7 +603,7 @@ impl Chunk {
         if slot.is_some() {
             return false;
         }
-        *slot = Some(Section {
+        *slot = Some(Arc::new(Section {
             blocks: Box::new([0; 4096]),
             add: None,
             data: Box::new([0; 2048]),
@@ -567,16 +611,19 @@ impl Chunk {
             sky_light: self.dimension.has_sky().then(|| Box::new([0; 2048])),
             random_ticking: 0,
             rest: Compound::new(),
-        });
+        }));
         true
     }
 
     fn section(&self, y: i32) -> Option<&Section> {
-        self.sections.get(y as usize)?.as_ref()
+        self.sections.get(y as usize)?.as_deref()
     }
 
     fn section_mut(&mut self, y: i32) -> Option<&mut Section> {
-        self.sections.get_mut(y as usize)?.as_mut()
+        self.sections
+            .get_mut(y as usize)?
+            .as_mut()
+            .map(Arc::make_mut)
     }
 
     fn has_section(&self, y: i32) -> bool {
@@ -662,7 +709,7 @@ impl Chunk {
             .sections
             .iter()
             .enumerate()
-            .filter_map(|(y, section)| section.as_ref().map(|section| (y, section)))
+            .filter_map(|(y, section)| section.as_deref().map(|section| (y, section)))
             .filter(|(_, section)| !section.is_empty())
             .collect();
         let mut primary_bitmap = 0;
@@ -896,6 +943,48 @@ mod tests {
     use fastnbt::ByteArray;
 
     use super::*;
+
+    #[test]
+    fn generation_requires_explicit_settings() {
+        let mut world = WorldReader {
+            path: PathBuf::new(),
+            level_data: None,
+            region_locks: Default::default(),
+        };
+        assert_eq!(world.default_generator_seed(), None);
+
+        let mut existing_seed = |data: Compound| {
+            world.level_data = Some(HashMap::from([("Data".into(), Value::Compound(data))]));
+            world.default_generator_seed()
+        };
+        let mut valid = Compound::from([
+            ("version".into(), Value::Int(19133)),
+            ("generatorName".into(), Value::String("default".into())),
+            ("generatorVersion".into(), Value::Int(1)),
+            ("RandomSeed".into(), Value::Long(0)),
+        ]);
+        assert_eq!(existing_seed(valid.clone()), Some(0));
+        valid.insert("RandomSeed".into(), Value::Long(i64::MIN));
+        assert_eq!(existing_seed(valid.clone()), Some(i64::MIN));
+
+        for key in ["RandomSeed", "generatorName", "generatorVersion"] {
+            let mut data = valid.clone();
+            data.remove(key);
+            assert_eq!(existing_seed(data), None, "missing {key}");
+        }
+        for (key, value) in [
+            ("RandomSeed", Value::Int(0)),
+            ("generatorName", Value::Int(1)),
+            ("generatorName", Value::String("flat".into())),
+            ("generatorVersion", Value::Long(1)),
+            ("generatorVersion", Value::Int(0)),
+            ("generatorVersion", Value::Int(2)),
+        ] {
+            let mut data = valid.clone();
+            data.insert(key.into(), value);
+            assert_eq!(existing_seed(data), None, "unsupported {key}");
+        }
+    }
 
     fn section(y: i8) -> Value {
         let mut blocks = vec![0; 4096];

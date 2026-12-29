@@ -33,7 +33,7 @@
 //   cx:i32 cz:i32 populated:u8
 //   65536 cells of id:u16 meta:u8, in provideChunk order:
 //   index = (x * 16 + z) * 256 + y.
-//   Then 256 biome ids in the chunk's own order (z * 16 + x).
+//   Then 256 biome ids (u8) and 256 HeightMap entries (i32), both z * 16 + x.
 
 import java.io.DataOutputStream;
 import java.io.FileOutputStream;
@@ -332,6 +332,11 @@ public class Oracle1710 extends ahb {
                 }
                 byte[] biomes = chunk.m();
                 out.write(biomes, 0, 256);
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        out.writeInt(chunk.b(lx, lz)); // Chunk.getHeightValue, not a block scan
+                    }
+                }
                 written++;
             }
         }
@@ -648,13 +653,13 @@ public class Oracle1710 extends ahb {
     }
 
     /** ChunkProviderServer's load/provide/populate, without the disk or the empty chunk. */
-    static final int RECORD_BYTES = 9 + 65536 * 3 + 256;
+    static final int RECORD_BYTES = 9 + 65536 * 3 + 256 + 256 * Integer.BYTES;
     static final String JAR_SHA1 = "952438ac4e01b4d115c5fc38f891710c4941df29";
 
     static void header(DataOutputStream out, String mode, boolean structures, long seed,
             int cx, int cz, int countX, int countZ) throws Exception {
         out.write("FWORACLE".getBytes(StandardCharsets.US_ASCII));
-        out.writeShort(1);
+        out.writeShort(2);
         out.writeByte(mode.equals("raw") ? 0 : mode.equals("mine") ? 2 : mode.equals("pyramid") ? 3 : mode.equals("jungle") ? 4 : mode.equals("village") ? 5 : mode.equals("portal") ? 6 : mode.equals("passages") ? 7 : mode.equals("stairs") ? 8 : mode.equals("stronghold") ? 9 : 1);
         out.writeByte(structures ? 1 : 0);
         out.writeLong(seed);

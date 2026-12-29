@@ -203,14 +203,16 @@ fn run(options: Options) -> io::Result<()> {
     const CHUNK_PUBLISH_BUDGET: usize = CHUNK_LOAD_CAPACITY;
 
     fs::create_dir_all(&options.world_dir)?;
-    let world = WorldReader::open(options.world_dir)?;
+    let world = WorldReader::open_server(options.world_dir)?;
     let level = world.level_info();
     let world_path = world.path().to_owned();
-    // D12: only the default Overworld. Flat, large biomes and amplified
-    // stay unread where the region has no chunk.
-    let mut chunks = if level.generator_name == "default" {
-        ChunkLoader::with_generator(world, CHUNK_LOAD_CAPACITY, options.io_threads, level.seed)?
+    // Unsupported or incomplete generation settings still allow existing chunks.
+    let mut chunks = if let Some(seed) = world.default_generator_seed() {
+        ChunkLoader::with_generator(world, CHUNK_LOAD_CAPACITY, options.io_threads, seed)?
     } else {
+        eprintln!(
+            "World generation disabled: missing or unsupported level.dat settings (expected default v1 and a Long RandomSeed)"
+        );
         ChunkLoader::new(world, CHUNK_LOAD_CAPACITY, options.io_threads)?
     };
     if options.metrics.is_some() {

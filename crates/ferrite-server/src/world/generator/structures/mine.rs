@@ -748,6 +748,7 @@ mod tests {
         let mut supports = 0;
         for rec in dump.records {
             let c = &columns.chunks[&(rec.cx, rec.cz)];
+            rec.assert_heights(c);
             assert_eq!(rec.biomes, c.biomes());
             for i in 0..oracle::CELLS {
                 let (x, y, z) = ((i / 4096) as i32, (i % 256) as i32, ((i / 256) % 16) as i32);

@@ -4,6 +4,7 @@
 //! The terrain of a chunk ([`terrain::Terrain::provide`]) depends on the seed
 //! and the chunk's coordinates only, so loader threads make it in any order.
 
+mod animals;
 pub mod biomes;
 pub mod caves;
 pub mod decorate;
@@ -143,6 +144,15 @@ mod tests {
         let mut bad_chunks = 0;
         for record in &dump.records {
             let raw = terrain.provide(record.cx, record.cz);
+            let chunk = Chunk::generated(
+                Dimension::Overworld,
+                record.cx,
+                record.cz,
+                &raw.blocks,
+                &raw.meta,
+                raw.biomes,
+            );
+            record.assert_heights(&chunk);
             let mut problems = Vec::new();
             let (mut block_diff, mut meta_diff, mut first) = (0, 0, None);
             for index in 0..oracle::CELLS {

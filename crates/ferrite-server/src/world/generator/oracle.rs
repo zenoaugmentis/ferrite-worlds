@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
 pub const MAGIC: &[u8; 8] = b"FWORACLE";
-pub const FORMAT: u16 = 1;
+pub const FORMAT: u16 = 2;
 pub const JAR_SHA1: &str = "952438ac4e01b4d115c5fc38f891710c4941df29";
 pub const CELLS: usize = 65_536;
 pub const CELL_BYTES: usize = CELLS * 3;
 pub const BIOME_BYTES: usize = 256;
-pub const RECORD_BYTES: usize = 9 + CELL_BYTES + BIOME_BYTES;
+const HEIGHT_BYTES: usize = 256 * 4;
+pub const RECORD_BYTES: usize = 9 + CELL_BYTES + BIOME_BYTES + HEIGHT_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -16,6 +17,10 @@ pub enum Mode {
     Pyramid,
     Jungle,
     Village,
+    Portal,
+    Passages,
+    Stairs,
+    Stronghold,
 }
 
 #[derive(Debug)]
@@ -25,9 +30,23 @@ pub struct Record<'a> {
     pub populated: bool,
     cells: &'a [u8],
     pub biomes: &'a [u8],
+    heights: [i32; 256],
 }
 
 impl Record<'_> {
+    pub fn assert_heights(&self, chunk: &crate::world::Chunk) {
+        for (index, &expected) in self.heights.iter().enumerate() {
+            let (x, z) = ((index % 16) as i32, (index / 16) as i32);
+            assert_eq!(
+                chunk.height_value(x, z),
+                expected,
+                "HeightMap chunk ({},{}) local ({x},{z}), Ferrite vs vanilla",
+                self.cx,
+                self.cz
+            );
+        }
+    }
+
     pub fn id(&self, index: usize) -> u16 {
         let offset = index * 3;
         u16::from_be_bytes([self.cells[offset], self.cells[offset + 1]])
@@ -64,6 +83,10 @@ pub fn parse(data: &[u8], expected_seed: i64) -> Result<Dump<'_>, String> {
         3 => Mode::Pyramid,
         4 => Mode::Jungle,
         5 => Mode::Village,
+        6 => Mode::Portal,
+        7 => Mode::Passages,
+        8 => Mode::Stairs,
+        9 => Mode::Stronghold,
         mode => return Err(format!("invalid oracle mode {mode}")),
     };
     let structures = match input.u8()? {
@@ -126,6 +149,15 @@ pub fn parse(data: &[u8], expected_seed: i64) -> Result<Dump<'_>, String> {
         };
         let cells = input.take(CELL_BYTES)?;
         let biomes = input.take(BIOME_BYTES)?;
+        let mut heights = [0; 256];
+        for (index, height) in heights.iter_mut().enumerate() {
+            *height = input.i32()?;
+            if !(0..=256).contains(height) {
+                return Err(format!(
+                    "invalid HeightMap value {height} at ({cx},{cz}) index {index}"
+                ));
+            }
+        }
         let in_area = (i64::from(cx) - i64::from(origin.0) >= 0)
             && (i64::from(cx) - i64::from(origin.0) < i64::from(size.0))
             && (i64::from(cz) - i64::from(origin.1) >= 0)
@@ -144,6 +176,7 @@ pub fn parse(data: &[u8], expected_seed: i64) -> Result<Dump<'_>, String> {
             populated,
             cells,
             biomes,
+            heights,
         });
     }
     if input.offset != data.len() {
@@ -333,6 +366,67 @@ mod tests {
         data
     }
 
+    fn fixture() -> Vec<u8> {
+        let mut data = header(1, 4);
+        for (cx, cz) in [(-2_i32, -3_i32), (-2, -2), (-1, -3), (-1, -2)] {
+            data.extend_from_slice(&cx.to_be_bytes());
+            data.extend_from_slice(&cz.to_be_bytes());
+            data.push(0);
+            data.resize(data.len() + CELL_BYTES + BIOME_BYTES, 0);
+            for height in 0_i32..256 {
+                data.extend_from_slice(&height.to_be_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn reads_height_maps_and_rejects_bad_values_and_old_layouts() {
+        let mut data = fixture();
+        let dump = parse(&data, 1).unwrap();
+        for record in dump.records {
+            assert_eq!(record.heights[16], 16);
+            assert_eq!(record.heights[255], 255);
+        }
+        let last = data.len() - 4;
+        data[last..].copy_from_slice(&256_i32.to_be_bytes());
+        assert_eq!(parse(&data, 1).unwrap().records[3].heights[255], 256);
+        for invalid in [-1_i32, 257] {
+            data[last..].copy_from_slice(&invalid.to_be_bytes());
+            assert!(parse(&data, 1).unwrap_err().contains("HeightMap"));
+        }
+        data.pop();
+        assert!(parse(&data, 1).unwrap_err().contains("truncated"));
+        data[40..44].copy_from_slice(&((RECORD_BYTES - HEIGHT_BYTES) as u32).to_be_bytes());
+        assert!(parse(&data, 1).unwrap_err().contains("record size"));
+        data[8..10].copy_from_slice(&1_u16.to_be_bytes());
+        assert!(parse(&data, 1).unwrap_err().contains("unsupported"));
+    }
+
+    #[test]
+    fn compares_stored_heights_in_z_major_order() {
+        let data = fixture();
+        let dump = parse(&data, 1).unwrap();
+        let mut blocks = vec![0; CELLS];
+        for x in 0..16 {
+            for z in 0..16 {
+                let height = z * 16 + x;
+                if height > 0 {
+                    blocks[(x * 16 + z) * 256 + height - 1] = 1;
+                }
+            }
+        }
+        let chunk = crate::world::Chunk::generated(
+            crate::world::Dimension::Overworld,
+            -2,
+            -3,
+            &blocks,
+            &vec![0; CELLS],
+            [0; 256],
+        );
+        dump.records[0].assert_heights(&chunk);
+    }
+
     #[test]
     fn rejects_empty_truncated_and_wrong_seed_dumps() {
         assert!(parse(&[], 1).is_err());
@@ -343,14 +437,7 @@ mod tests {
         huge[28..32].copy_from_slice(&i32::MAX.to_be_bytes());
         huge[32..36].copy_from_slice(&1_i32.to_be_bytes());
         assert!(parse(&huge, 1).unwrap_err().contains("truncated"));
-        let mut valid = header(1, 4);
-        for (cx, cz) in [(-2_i32, -3_i32), (-2, -2), (-1, -3), (-1, -2)] {
-            valid.extend_from_slice(&cx.to_be_bytes());
-            valid.extend_from_slice(&cz.to_be_bytes());
-            valid.push(0);
-            valid.resize(valid.len() + CELL_BYTES + BIOME_BYTES, 0);
-        }
-        assert!(parse(&valid, 1).is_ok());
+        let mut valid = fixture();
         valid.push(0);
         assert!(parse(&valid, 1).unwrap_err().contains("trailing"));
     }

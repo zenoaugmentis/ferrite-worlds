@@ -86,6 +86,7 @@ fn check_temple(mode: oracle::Mode) {
     let mut chests = std::collections::BTreeMap::new();
     for rec in dump.records {
         let chunk = &columns.chunks[&(rec.cx, rec.cz)];
+        rec.assert_heights(chunk);
         assert_eq!(rec.biomes, chunk.biomes());
         for i in 0..oracle::CELLS {
             let (x, y, z) = ((i / 4096) as i32, (i % 256) as i32, ((i / 256) % 16) as i32);

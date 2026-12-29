@@ -1,27 +1,30 @@
 use super::super::{Bounds, Columns, JavaRandom, StructureLocator};
-use crate::world::generator::Generator;
+use crate::world::generator::{Generator, oracle};
 
 #[test]
 #[ignore]
 fn stronghold_portal_java() {
-    compare(false, false, false);
+    compare(oracle::Mode::Portal);
 }
 #[test]
 #[ignore]
 fn stronghold_passages_java() {
-    compare(true, false, false);
+    compare(oracle::Mode::Passages);
 }
 #[test]
 #[ignore]
 fn stronghold_stairs_java() {
-    compare(true, true, false);
+    compare(oracle::Mode::Stairs);
 }
 #[test]
 #[ignore]
 fn stronghold_stronghold_java() {
-    compare(false, false, true);
+    compare(oracle::Mode::Stronghold);
 }
-fn compare(passages: bool, stairs: bool, full: bool) {
+fn compare(mode: oracle::Mode) {
+    let full = mode == oracle::Mode::Stronghold;
+    let stairs = mode == oracle::Mode::Stairs;
+    let passages = stairs || mode == oracle::Mode::Passages;
     let env = |k| std::env::var(k).unwrap();
     let path = env("FERRITE_PORTAL");
     let seed: i64 = env("FERRITE_SEED").parse().unwrap();
@@ -83,34 +86,28 @@ fn compare(passages: bool, stairs: bool, full: bool) {
         }
     }
     let data = std::fs::read(&path).unwrap();
-    let mut i = data.len() - 49 * (9 + 65536 * 3 + 256);
+    let dump = oracle::parse(&data, seed).unwrap();
+    assert_eq!(dump.mode, mode);
+    assert!(dump.structures);
+    assert_eq!(dump.origin, (cx - 3, cz - 3));
+    assert_eq!(dump.size, (7, 7));
     let mut diffs: Vec<(i32, i32, i32, (u16, u8), (u16, u8))> = Vec::new();
-    for z in cz - 3..=cz + 3 {
-        for x in cx - 3..=cx + 3 {
-            assert_eq!(&data[i..i + 4], &x.to_be_bytes());
-            assert_eq!(&data[i + 4..i + 8], &z.to_be_bytes());
-            i += 9;
-            for a in x * 16..x * 16 + 16 {
-                for b in z * 16..z * 16 + 16 {
-                    for y in 0..256 {
-                        let rust = c.block(a, y, b);
-                        let java = (u16::from_be_bytes([data[i], data[i + 1]]), data[i + 2]);
-                        if rust != java && diffs.len() < 12 {
-                            diffs.push((a, y, b, rust, java));
-                        }
-                        i += 3;
-                    }
-                }
-            }
-            for b in z * 16..z * 16 + 16 {
-                for a in x * 16..x * 16 + 16 {
-                    assert_eq!(c.biome_id(a, b), data[i]);
-                    i += 1;
-                }
+    for record in dump.records {
+        let (x, z) = (record.cx, record.cz);
+        for i in 0..oracle::CELLS {
+            let a = x * 16 + (i / 4096) as i32;
+            let b = z * 16 + ((i / 256) % 16) as i32;
+            let y = (i % 256) as i32;
+            let rust = c.block(a, y, b);
+            let java = (record.id(i), record.meta(i));
+            if rust != java && diffs.len() < 12 {
+                diffs.push((a, y, b, rust, java));
             }
         }
+        let chunk = &c.chunks[&(x, z)];
+        assert_eq!(record.biomes, chunk.biomes());
+        record.assert_heights(chunk);
     }
-    assert_eq!(i, data.len());
     if full {
         let mut chests: Vec<String> = Vec::new();
         for x in cx - 3..=cx + 3 {
