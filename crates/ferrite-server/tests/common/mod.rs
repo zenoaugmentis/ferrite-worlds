@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrite_protocol::packets::{Handshake, NextState};
 use ferrite_protocol::{Frame, FrameDecoder, PayloadReader, PayloadWriter, encode_frame};
@@ -248,11 +248,10 @@ impl PlayReader {
             if left.is_zero() {
                 return None;
             }
+            let previous = self.stream.read_timeout().unwrap();
             self.stream.set_read_timeout(Some(left)).unwrap();
             let read = self.stream.read(&mut chunk);
-            self.stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            self.stream.set_read_timeout(previous).unwrap();
             match read {
                 Ok(0) => panic!("server closed the connection"),
                 Ok(n) => self.decoder.feed(&chunk[..n]),
@@ -271,12 +270,23 @@ impl PlayReader {
 
     /// Reads until a frame with `id`, answering Keep Alive on the way.
     pub fn until(&mut self, id: i32) -> Frame {
+        let timeout = self
+            .stream
+            .read_timeout()
+            .unwrap()
+            .unwrap_or_default()
+            .max(Duration::from_secs(60));
+        self.until_deadline(id, Instant::now() + timeout)
+            .unwrap_or_else(|| panic!("timed out waiting for packet 0x{id:02x} after {timeout:?}"))
+    }
+
+    /// Keep Alive or Time Update traffic must not extend a chunk wait forever.
+    pub fn until_deadline(&mut self, id: i32, deadline: Instant) -> Option<Frame> {
         loop {
-            let frame = self
-                .next()
-                .unwrap_or_else(|| panic!("closed before 0x{id:02x}"));
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let frame = self.next_within(left)?;
             if frame.id == id {
-                return frame;
+                return Some(frame);
             }
             if frame.id == 0x00 && frame.payload.len() == 4 {
                 self.stream

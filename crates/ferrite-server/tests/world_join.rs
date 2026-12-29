@@ -214,8 +214,20 @@ fn read_view(
     let position = session.until(PLAYER_POSITION_AND_LOOK_ID).payload;
     let mut bulks = Vec::new();
     let mut columns = HashMap::new();
+    let deadline = Instant::now() + Duration::from_secs(90);
     while columns.len() < expected_columns {
-        let bulk = session.until(MAP_CHUNK_BULK_ID);
+        let bulk = session
+            .until_deadline(MAP_CHUNK_BULK_ID, deadline)
+            .unwrap_or_else(|| {
+                let missing: Vec<_> = (-VIEW..=VIEW)
+                    .flat_map(|x| (-VIEW..=VIEW).map(move |z| (x, z)))
+                    .filter(|pos| !columns.contains_key(pos))
+                    .collect();
+                panic!(
+                    "{name}: received {}/{expected_columns} columns; not received: {missing:?}",
+                    columns.len()
+                );
+            });
         let mut reader = &bulk.payload[..];
         let count = i16::from_be_bytes([reader[0], reader[1]]) as usize;
         let length = i32::from_be_bytes(reader[2..6].try_into().unwrap()) as usize;
@@ -375,6 +387,28 @@ fn new_world_records_seed_but_missing_metadata_never_reseeds_regions() {
     assert_eq!(open(), None);
     assert!(!dir.join("level.dat").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn chunk_wait_has_a_deadline_even_with_keep_alive_traffic() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let packet = encode_frame(0x00, &[1, 2, 3, 4]);
+    peer.write_all(&packet).unwrap();
+    let mut session = PlayReader::new(stream);
+    let deadline = Instant::now() + Duration::from_millis(100);
+    assert!(
+        session
+            .until_deadline(MAP_CHUNK_BULK_ID, deadline)
+            .is_none()
+    );
+    assert!(session.stream.read_timeout().unwrap().is_none());
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut reply = vec![0; packet.len()];
+    std::io::Read::read_exact(&mut peer, &mut reply).unwrap();
+    assert_eq!(reply, packet);
 }
 
 #[test]
