@@ -1,16 +1,19 @@
+mod controls;
+
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
 
 use crate::gpu_trace::record;
-use crate::renderer::{Frame, Renderer, Scene};
+use crate::renderer::{Frame, Renderer};
+use controls::Controls;
 
 const RESIZE_QUIET: Duration = Duration::from_millis(90);
 const TITLE: &str = "Ferrite Worlds";
@@ -26,6 +29,7 @@ pub fn run(backends: wgpu::Backends) -> Result<(), Box<dyn Error>> {
         errors: event_loop.create_proxy(),
         error: None,
         redraw: Redraw::default(),
+        controls: Controls::default(),
     };
     record(format_args!("start {backends:?}"));
     event_loop.run_app(&mut app)?;
@@ -44,10 +48,12 @@ struct App {
     errors: EventLoopProxy<String>,
     error: Option<String>,
     redraw: Redraw,
+    controls: Controls,
 }
 
 #[derive(Default)]
 struct Redraw {
+    last_size: Option<PhysicalSize<u32>>,
     zero_size: bool,
     occluded: bool,
     deadline: Option<Instant>,
@@ -59,10 +65,26 @@ impl Redraw {
     }
 
     fn resize(&mut self, size: PhysicalSize<u32>, now: Instant) {
+        self.last_size = Some(size);
         self.zero_size = size.width == 0 || size.height == 0;
         // The size in a resize notification can already be stale by the next paint.
         // Skip intermediate swapchain configurations and draw the latest real size.
         self.deadline = self.visible().then_some(now + RESIZE_QUIET);
+    }
+
+    fn prepare_frame(&mut self, size: PhysicalSize<u32>, now: Instant) -> bool {
+        if !self.due(now) {
+            return false;
+        }
+        // A queued redraw can observe a new physical size before Resized arrives.
+        // Apply the same quiet period even when no resize notification follows.
+        if self.last_size.is_some_and(|last| last != size) {
+            self.resize(size, now);
+            return false;
+        }
+        self.last_size = Some(size);
+        self.deadline = None;
+        true
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -119,6 +141,18 @@ impl ApplicationHandler<String> for App {
         self.fail(event_loop, error);
     }
 
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            self.controls.mouse_motion(delta);
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(renderer) = &self.renderer {
+            self.controls.release(&renderer.window);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(renderer) = &mut self.renderer else {
             return;
@@ -131,35 +165,42 @@ impl ApplicationHandler<String> for App {
                 record(format_args!("close"));
                 event_loop.exit();
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
-                let PhysicalKey::Code(key) = event.physical_key else {
-                    return;
-                };
-                let scene = match key {
-                    KeyCode::Digit0 | KeyCode::Numpad0 => Scene::Sky,
-                    KeyCode::Digit1 | KeyCode::Numpad1 => Scene::Triangle,
-                    KeyCode::Digit2 | KeyCode::Numpad2 => Scene::Square,
-                    KeyCode::Digit3 | KeyCode::Numpad3 => Scene::Cube,
-                    KeyCode::Digit4 | KeyCode::Numpad4 => Scene::Overlap,
-                    _ => return,
-                };
-                renderer.select_scene(scene);
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.redraw.visible() => self.controls.capture(&renderer.window),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if !event.repeat => {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    self.controls
+                        .key(&renderer.window, key, event.state.is_pressed());
+                }
             }
             WindowEvent::Focused(focused) => {
                 record(format_args!("focus={focused}"));
-                if focused && self.redraw.due(Instant::now()) {
+                if !focused {
+                    self.controls.release(&renderer.window);
+                } else if self.redraw.due(Instant::now()) {
                     renderer.window.request_redraw();
                 }
             }
             WindowEvent::Resized(size) => {
                 record(format_args!("resize {}x{}", size.width, size.height));
                 self.redraw.resize(size, Instant::now());
+                if !self.redraw.visible() {
+                    self.controls.release(&renderer.window);
+                }
             }
             WindowEvent::Occluded(hidden) => {
                 record(format_args!("occluded={hidden}"));
                 self.redraw.set_occluded(hidden);
+                if hidden {
+                    self.controls.release(&renderer.window);
+                }
                 if self.redraw.due(Instant::now()) {
                     renderer.window.request_redraw();
                 }
@@ -167,11 +208,19 @@ impl ApplicationHandler<String> for App {
             WindowEvent::ScaleFactorChanged { .. } if self.redraw.due(Instant::now()) => {
                 renderer.window.request_redraw();
             }
-            WindowEvent::RedrawRequested if self.redraw.due(Instant::now()) => {
-                self.redraw.deadline = None;
+            WindowEvent::RedrawRequested => {
+                let size = renderer.window.inner_size();
+                if !self.redraw.prepare_frame(size, Instant::now()) {
+                    if !self.redraw.visible() {
+                        self.controls.release(&renderer.window);
+                    }
+                    return;
+                }
                 record(format_args!("redraw"));
-                match renderer.draw() {
-                    Ok(Frame::Presented | Frame::Suspended) => {}
+                self.controls.step();
+                match renderer.draw(size, self.controls.scene, self.controls.camera) {
+                    Ok(Frame::Presented) => self.controls.presented(&renderer.window),
+                    Ok(Frame::Suspended) => self.controls.release(&renderer.window),
                     Ok(Frame::Retry) => {
                         self.redraw.deadline = Some(Instant::now() + Duration::from_millis(100))
                     }
@@ -183,7 +232,7 @@ impl ApplicationHandler<String> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // A static scene only needs a new frame on window events or after a transient failure.
+        // Flight requests the next frame only after presentation. Defer retries and resize bursts.
         if let Some(deadline) = self.redraw.deadline {
             if Instant::now() < deadline {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -235,6 +284,24 @@ mod tests {
         let last = start + Duration::from_millis(90);
         assert!(!state.due(last + RESIZE_QUIET - Duration::from_millis(1)));
         assert!(state.due(last + RESIZE_QUIET));
+    }
+
+    #[test]
+    fn paint_before_resize_notification_waits_for_the_settled_size() {
+        let start = Instant::now();
+        let mut state = Redraw::default();
+        assert!(state.prepare_frame(INITIAL_SIZE, start));
+        let intermediate = PhysicalSize::new(1280, 719);
+        assert!(!state.prepare_frame(intermediate, start));
+        let last = start + Duration::from_millis(29);
+        let final_size = PhysicalSize::new(886, 532);
+        state.resize(final_size, last);
+        assert!(!state.prepare_frame(final_size, start + RESIZE_QUIET));
+        assert!(state.prepare_frame(final_size, last + RESIZE_QUIET));
+        assert!(state.deadline.is_none());
+        let next = last + Duration::from_secs(1);
+        assert!(!state.prepare_frame(INITIAL_SIZE, next));
+        assert!(state.prepare_frame(INITIAL_SIZE, next + RESIZE_QUIET));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use glam::{Mat4, Vec3};
+use glam::Vec3;
+
+use crate::camera::Camera;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scene {
@@ -24,17 +26,13 @@ impl Scene {
         }
     }
 
-    pub fn view_projection(self, aspect: f32) -> Mat4 {
+    pub fn camera(self) -> Camera {
         let (target, offset) = match self {
             Self::Cube => (Vec3::ZERO, Vec3::new(1.7, 1.35, 2.3)),
             Self::Overlap => (Vec3::new(-0.4, -0.06, -0.36), Vec3::new(2.65, 2.1, 3.55)),
             _ => (Vec3::ZERO, Vec3::Z * 3.2),
         };
-        let view = glam::camera::rh::view::look_at_mat4(target + offset, target, Vec3::Y);
-        // Keep the smaller dimension's field of view fixed in portrait and landscape.
-        let fov_y = 2.0 * (0.4 / aspect.min(1.0)).atan();
-        // wgpu uses Y-up and a 0..1 depth range on every backend.
-        glam::camera::rh::proj::directx::perspective(fov_y, aspect, 0.1, 100.0) * view
+        Camera::looking_at(target + offset, target)
     }
 }
 
@@ -169,7 +167,7 @@ mod tests {
         let mesh = Mesh::demo();
         for aspect in [16.0 / 9.0, 1.0, 9.0 / 16.0] {
             for scene in [Scene::Triangle, Scene::Square, Scene::Cube, Scene::Overlap] {
-                let matrix = scene.view_projection(aspect);
+                let matrix = scene.camera().view_projection(aspect);
                 for i in scene.indices() {
                     let vertex = mesh.vertices[mesh.indices[i as usize] as usize];
                     let p = matrix.project_point3(Vec3::from_array(vertex.position));
@@ -185,7 +183,7 @@ mod tests {
     #[test]
     fn resize_preserves_square_and_depth_increases_with_distance() {
         for aspect in [0.5, 1.0, 2.0] {
-            let m = Scene::Square.view_projection(aspect);
+            let m = Scene::Square.camera().view_projection(aspect);
             let across = m.project_point3(Vec3::X).x * aspect;
             let up = m.project_point3(Vec3::Y).y;
             assert!((across - up).abs() < 1e-5);
