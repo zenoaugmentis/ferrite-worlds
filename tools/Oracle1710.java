@@ -77,6 +77,10 @@ public class Oracle1710 extends ahb {
     }
 
     static void run(String[] args) throws Exception {
+        if (args.length == 1 && args[0].equals("rails")) {
+            railCases();
+            return;
+        }
         if (args.length == 1 && args[0].equals("dungeons")) {
             dungeons();
             return;
@@ -355,6 +359,48 @@ public class Oracle1710 extends ahb {
             dq enchants = item.m("tag").c("StoredEnchantments", 10);
             for (int j = 0; j < enchants.c(); j++)
                 row.append("+").append(enchants.b(j).f("id")).append(":").append(enchants.b(j).f("lvl"));
+        }
+    }
+
+    // Place a crossing in every order. Record shapes after each prefix too,
+    // so corners, straight runs and T junctions have independent assertions.
+    static void railCases() throws Exception {
+        Class.forName("kl").getMethod("b").invoke(null);
+        Path dir = Files.createTempDirectory("ferrite-rails-");
+        Oracle1710 world = new Oracle1710(new ayq(dir.toFile(), "rails", false),
+                new ahj(1L, ahk.b, false, false, ahm.b));
+        world.y = true;
+        world.store.loadOnProvide = false;
+        world.store.raw(0, 0);
+        railOrders(world, "");
+    }
+
+    static void railOrders(Oracle1710 world, String order) {
+        if (order.length() < 5) {
+            for (char c = '0'; c <= '4'; c++)
+                if (order.indexOf(c) < 0) railOrders(world, order + c);
+            return;
+        }
+        // centre, north, south, west, east. 0 = level, otherwise one raised arm.
+        int[] x = {8, 8, 8, 7, 9}, z = {8, 7, 9, 8, 8};
+        for (int raised = 0; raised <= 4; raised++) {
+            int[] y = {160, 160, 160, 160, 160};
+            if (raised != 0) y[raised]++;
+            for (int i = 0; i < 5; i++) {
+                world.d(x[i], 161, z[i], aji.e(0), 0, 2);
+                world.d(x[i], 160, z[i], aji.e(0), 0, 2);
+                world.d(x[i], y[i] - 1, z[i], aji.e(1), 0, 2);
+            }
+            StringBuilder row = new StringBuilder(order).append(' ').append(raised);
+            for (int step = 0; step < 5; step++) {
+                int i = order.charAt(step) - '0';
+                world.d(x[i], y[i], z[i], aji.e(66), i >= 3 ? 1 : 0, 2);
+                row.append(' ');
+                for (int j = 0; j < 5; j++)
+                    row.append(aji.b(world.a(x[j], y[j], z[j])) == 66
+                            ? (char) ('0' + world.e(x[j], y[j], z[j])) : '-');
+            }
+            System.out.println(row);
         }
     }
 

@@ -42,6 +42,11 @@ CASES = [
     *(("isolated", 12345, x, z, 1, enabled)
       for x, z in [(-46, 59), (-44, 59)] for enabled in (False, True)),
     ("isolated", 12345, -24, 26, 1, False),
+    # Swamp canopy overlap, a second swamp, and mutation samples from biomeSamples.
+    ("isolated", 98765, 26, 38, 1, False),
+    ("isolated", 777, 2, -8, 1, False),
+    ("isolated", 777, -42, -126, 1, False),
+    ("isolated", 98765, -4, -54, 1, False),
     *(("isolated", 12345, x, z, 1, False)
       for x, z in [(36, 16), (37, 16), (36, 17), (98, 58), (37, 17), (38, 17), (39, 16), (39, 18)]),
     ("isolated", 12345, 0, 58, 1, False),
@@ -147,6 +152,17 @@ def verify(jar, work):
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8",
                     "-cp", "server.jar", "-d", ".", ROOT / "tools/Oracle1710.java"], cwd=work, check=True)
     java = ["java", f"-Djava.io.tmpdir={work}", "-cp", os.pathsep.join(map(str, (work, jar))), "Oracle1710"]
+    rails = subprocess.run([*java, "rails"], cwd=work, check=True, timeout=120,
+                           text=True, stdout=subprocess.PIPE)
+    fixture = ROOT / "crates/ferrite-server/data/rails-1.7.10.txt"
+    if rails.stdout.splitlines() != fixture.read_text(encoding="utf-8").splitlines():
+        raise ValueError("Rail junction fixture differs from Java")
+    result = subprocess.run(["cargo", "test", "--release", "-p", "ferrite-server", "--lib",
+                             "world::generator::structures::mine::tests::rail_junctions_match_java_after_every_placement",
+                             "--", "--exact"], cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+    print(result.stdout, flush=True)
+    if "1 passed" not in result.stdout:
+        raise RuntimeError("Missing rail junction comparison")
     rooms = subprocess.run([*java, "dungeons"], cwd=work, check=True, timeout=120,
                            text=True, stdout=subprocess.PIPE)
     fixture = ROOT / "crates/ferrite-server/data/dungeons-1.7.10.txt"

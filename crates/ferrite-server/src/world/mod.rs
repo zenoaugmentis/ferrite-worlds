@@ -335,10 +335,10 @@ pub struct Chunk {
     /// `TileTicks`: as read, until the world takes them into its queue;
     /// as the queue has them, once the world refreshes them for a write.
     tile_ticks: Vec<ticks::TileTick>,
-    /// The chunk's file has a `TileTicks` list (vanilla writes none when
-    /// there are no updates).
+    /// The file contained ticks managed by the scheduler. Opaque ticks stay
+    /// in level_rest and alone never make a chunk dirty.
     stored_tile_ticks: bool,
-    /// Set only on fresh terrain. The game consumes this once on publication
+    /// Set on fresh terrain or completed population. The game consumes this once on publication
     /// so save-all includes generated chunks even before the first block edit.
     needs_initial_save: bool,
     /// Every other tag of `Level` (entities, tile entities, HeightMap,
@@ -398,11 +398,35 @@ impl Chunk {
         let flag = |name: &str| matches!(level.get(name), Some(Value::Byte(value)) if *value != 0);
         let terrain_populated = flag("TerrainPopulated");
         let light_populated = flag("LightPopulated");
-        let stored_tile_ticks = level.contains_key("TileTicks");
-        let tile_ticks = match level.remove("TileTicks") {
-            Some(Value::List(list)) => list.iter().filter_map(tile_tick).collect(),
-            _ => Vec::new(),
-        };
+        // Avoid appending generated compounds to a non-compound list or
+        // decorating over a malformed container inventory on the next save.
+        for name in ["Entities", "TileEntities", "TileTicks"] {
+            if let Some(value) = level.get(name) {
+                let Value::List(entries) = value else {
+                    return Err(invalid_data(format!("{name} must be an NBT list")));
+                };
+                if entries.iter().any(|e| !matches!(e, Value::Compound(_))) {
+                    return Err(invalid_data(format!("{name} entries must be compounds")));
+                }
+            }
+        }
+        // The scheduler consumes unknown IDs as air and cannot carry mod NBT.
+        // Leave opaque entries in level_rest, outside the mutable vanilla queue.
+        let mut tile_ticks = Vec::new();
+        if let Some(Value::List(entries)) = level.get_mut("TileTicks") {
+            entries.retain(|entry| {
+                if let Some(tick) = tile_tick(entry) {
+                    tile_ticks.push(tick);
+                    false
+                } else {
+                    true
+                }
+            });
+            if entries.is_empty() {
+                level.remove("TileTicks");
+            }
+        }
+        let stored_tile_ticks = !tile_ticks.is_empty();
         let stored_heights = match level.remove("HeightMap") {
             Some(Value::IntArray(heights)) if heights.len() == 256 => {
                 Some(std::array::from_fn(|i| heights[i]))
@@ -525,7 +549,11 @@ impl Chunk {
                     ("p".to_string(), Value::Int(tick.p)),
                 ]))
             });
-            level.insert("TileTicks".into(), Value::List(list.collect()));
+            let mut merged: Vec<_> = list.collect();
+            if let Some(Value::List(opaque)) = level.remove("TileTicks") {
+                merged.extend(opaque);
+            }
+            level.insert("TileTicks".into(), Value::List(merged));
         }
         let mut root = self.root_rest.clone();
         root.insert("Level".into(), Value::Compound(level));
@@ -858,26 +886,32 @@ impl Section {
     }
 }
 
-/// One `TileTicks` entry, as vanilla's `getInteger` reads it: a missing
-/// or mistyped number is 0.
+/// Only consume records the vanilla queue can represent without dropping tags.
 fn tile_tick(value: &Value) -> Option<ticks::TileTick> {
     let Value::Compound(tag) = value else {
         return None;
     };
+    if tag
+        .keys()
+        .any(|key| !matches!(key.as_str(), "i" | "x" | "y" | "z" | "t" | "p"))
+    {
+        return None;
+    }
     let int = |name: &str| match tag.get(name) {
-        Some(Value::Int(value)) => *value,
-        Some(Value::Byte(value)) => i32::from(*value),
-        Some(Value::Short(value)) => i32::from(*value),
-        Some(Value::Long(value)) => *value as i32,
-        _ => 0,
+        Some(Value::Int(value)) => Some(*value),
+        _ => None,
     };
+    let block = u16::try_from(int("i")?).ok()?;
+    if block != 0 {
+        blocks::info(block)?;
+    }
     Some(ticks::TileTick {
-        block: u16::try_from(int("i")).unwrap_or(0),
-        x: int("x"),
-        y: int("y"),
-        z: int("z"),
-        t: int("t"),
-        p: int("p"),
+        block,
+        x: int("x")?,
+        y: int("y")?,
+        z: int("z")?,
+        t: int("t")?,
+        p: if tag.contains_key("p") { int("p")? } else { 0 },
     })
 }
 
@@ -1024,6 +1058,25 @@ mod tests {
             ])),
         )]))
         .unwrap()
+    }
+
+    #[test]
+    fn malformed_entity_and_tick_lists_are_rejected_before_population() {
+        for key in ["Entities", "TileEntities", "TileTicks"] {
+            for invalid in [Value::Int(1), Value::List(vec![Value::Int(2)])] {
+                let mut root = decode_root(&chunk_nbt(vec![])).unwrap();
+                let Some(Value::Compound(level)) = root.get_mut("Level") else {
+                    panic!()
+                };
+                level.insert(key.into(), invalid);
+                let bytes = fastnbt::to_bytes(&root).unwrap();
+                let err = Chunk::decode(&bytes, Dimension::Overworld, 3, -2)
+                    .err()
+                    .unwrap();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains(key));
+            }
+        }
     }
 
     #[test]

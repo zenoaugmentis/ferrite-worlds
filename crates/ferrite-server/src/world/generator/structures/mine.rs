@@ -356,55 +356,91 @@ impl View<'_> {
             };
             self.columns.set(x, y, z, id, meta);
             if id == 66 {
-                self.connect_rail(x, y, z);
-                for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                    for dy in [0, 1, -1] {
-                        if self.columns.block(x + dx, y + dy, z + dz).0 == 66 {
-                            self.connect_rail(x + dx, y + dy, z + dz);
-                            break;
-                        }
-                    }
-                }
+                self.connect_rail([x, y, z]);
             }
         }
     }
-    // A cart's short side rail can bend the main line. Once two rails
-    // connect through a corner a third adjacent rail does not displace them.
-    fn connect_rail(&mut self, x: i32, y: i32, z: i32) {
-        let [north, south, west, east] = [(0, -1), (0, 1), (-1, 0), (1, 0)].map(|(dx, dz)| {
-            [0, 1, -1]
-                .into_iter()
-                .find(|&dy| self.columns.block(x + dx, y + dy, z + dz).0 == 66)
-        });
-        let old = self.columns.block(x, y, z).1;
-        let shape = match (
-            north.is_some(),
-            south.is_some(),
-            west.is_some(),
-            east.is_some(),
-        ) {
-            (_, true, _, true) if old == 6 => 6,
-            (_, true, true, _) if old == 7 => 7,
-            (true, _, true, _) if old == 8 => 8,
-            (true, _, _, true) if old == 9 => 9,
-            (true, _, true, _) => 8,
-            (true, _, _, true) => 9,
-            (_, true, true, _) => 7,
+
+    // Direction indices are N,S,W,E. Opposite directions differ in bit 0.
+    const DIRS: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+
+    fn ends(shape: u8) -> [usize; 2] {
+        match shape {
+            1..=3 => [2, 3],
+            6 => [1, 3],
+            7 => [1, 2],
+            8 => [0, 2],
+            9 => [0, 3],
+            _ => [0, 1],
+        }
+    }
+
+    fn adjacent_rail(&mut self, [x, y, z]: [i32; 3], direction: usize) -> Option<([i32; 3], u8)> {
+        let (dx, dz) = Self::DIRS[direction];
+        [y, y + 1, y - 1].into_iter().find_map(|height| {
+            let (id, shape) = self.columns.block(x + dx, height, z + dz);
+            (id == 66).then_some(([x + dx, height, z + dz], shape))
+        })
+    }
+
+    // Only reciprocal connections occupy an endpoint. A newly placed rail
+    // can join a dangling end, but cannot steal an established straight or bend.
+    fn connected(&mut self, pos: [i32; 3], shape: u8) -> [bool; 4] {
+        let mut active = [false; 4];
+        for d in Self::ends(shape) {
+            active[d] = self
+                .adjacent_rail(pos, d)
+                .is_some_and(|(_, other)| Self::ends(other).contains(&(d ^ 1)));
+        }
+        active
+    }
+
+    fn shape(&mut self, [x, y, z]: [i32; 3], [n, s, w, e]: [bool; 4]) -> u8 {
+        // Unpowered ordinary rails resolve a simultaneous junction in this
+        // order. A slope applies only to a straight section.
+        match (n, s, w, e) {
             (_, true, _, true) => 6,
-            (_, _, true, _) | (_, _, _, true) => {
-                if west == Some(1) {
+            (_, true, true, _) => 7,
+            (true, _, _, true) => 9,
+            (true, _, true, _) => 8,
+            _ if w || e => {
+                if self.columns.block(x - 1, y + 1, z).0 == 66 {
                     3
-                } else if east == Some(1) {
+                } else if self.columns.block(x + 1, y + 1, z).0 == 66 {
                     2
                 } else {
                     1
                 }
             }
-            _ if south == Some(1) => 5,
-            _ if north == Some(1) => 4,
+            _ if self.columns.block(x, y + 1, z + 1).0 == 66 => 5,
+            _ if self.columns.block(x, y + 1, z - 1).0 == 66 => 4,
             _ => 0,
-        };
+        }
+    }
+
+    fn connect_rail(&mut self, pos: [i32; 3]) {
+        let available = std::array::from_fn(|d| {
+            self.adjacent_rail(pos, d).is_some_and(|(next, shape)| {
+                let links = self.connected(next, shape);
+                links[d ^ 1] || links.iter().filter(|&&b| b).count() < 2
+            })
+        });
+        let shape = self.shape(pos, available);
+        let [x, y, z] = pos;
         self.columns.set(x, y, z, 66, shape);
+        // Only the two chosen ends receive Java's neighbour callback.
+        for d in Self::ends(shape) {
+            if !available[d] {
+                continue;
+            }
+            if let Some((next, old)) = self.adjacent_rail(pos, d) {
+                let mut links = self.connected(next, old);
+                links[d ^ 1] = true;
+                let updated = self.shape(next, links);
+                let [nx, ny, nz] = next;
+                self.columns.set(nx, ny, nz, 66, updated);
+            }
+        }
     }
     fn room(&mut self, b: Bounds, entrances: &[Bounds]) {
         let rx = (b.max_x - b.min_x + 1) as f32 * 0.5;
@@ -626,6 +662,57 @@ impl View<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rail_junctions_match_java_after_every_placement() {
+        let fixture = include_str!("../../../../data/rails-1.7.10.txt");
+        let mut columns = Columns::with_options(1, false, true);
+        let mut view = View {
+            columns: &mut columns,
+            clip: Bounds::new(0, 0, 0, 15, 255, 15),
+        };
+        let mut cases = std::collections::HashSet::new();
+        for row in fixture.lines() {
+            let mut fields = row.split_whitespace();
+            let order = fields.next().unwrap();
+            let raised = fields.next().unwrap().parse::<usize>().unwrap();
+            assert!(cases.insert((order, raised)));
+            let mut positions = [
+                [8, 160, 8],
+                [8, 160, 7],
+                [8, 160, 9],
+                [7, 160, 8],
+                [9, 160, 8],
+            ];
+            if raised != 0 {
+                positions[raised][1] += 1;
+            }
+            for [x, y, z] in positions {
+                view.put([x, 161, z], 0, 0);
+                view.put([x, 160, z], 0, 0);
+                view.put([x, y - 1, z], 1, 0);
+            }
+            for (step, digit) in order.bytes().enumerate() {
+                let i = usize::from(digit - b'0');
+                view.put(positions[i], 66, u8::from(i >= 3));
+                let actual: String = positions
+                    .iter()
+                    .map(|&[x, y, z]| match view.columns.block(x, y, z) {
+                        (66, shape) => char::from(b'0' + shape),
+                        (0, _) => '-',
+                        other => panic!("unexpected block {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(
+                    actual,
+                    fields.next().unwrap(),
+                    "order={order}, raised={raised}, step={step}"
+                );
+            }
+            assert!(fields.next().is_none());
+        }
+        assert_eq!(cases.len(), 120 * 5);
+    }
+
     fn carts(chunk: &crate::world::Chunk, cx: i32, cz: i32) -> Vec<(String, i64, i64)> {
         use crate::world::{Chunk, Dimension, generator::oracle};
         use fastnbt::Value;

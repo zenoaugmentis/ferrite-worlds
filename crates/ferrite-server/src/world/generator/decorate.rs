@@ -712,7 +712,14 @@ fn broadleaf(c: &mut Columns, r: &mut JavaRandom, x: i32, mut y: i32, z: i32, tr
                     continue;
                 }
                 let id = c.block(x + dx, level, z + dz).0;
-                if air_or_leaves(id) {
+                // WorldGenSwamp checks opacity, not the small oak's air/leaf
+                // predicate. Replacing a vine also changes later vine RNG draws.
+                let replace = if swamp {
+                    !crate::world::blocks::info(id).is_some_and(|b| b.opaque_cube)
+                } else {
+                    air_or_leaves(id)
+                };
+                if replace {
                     c.set(x + dx, level, z + dz, LEAVES, meta);
                 }
             }

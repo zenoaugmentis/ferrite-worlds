@@ -247,15 +247,24 @@ impl PopulationWorker {
         let position = |v: &Value| match v {
             Value::Compound(t) => match (t.get("x"), t.get("y"), t.get("z")) {
                 (Some(Value::Int(x)), Some(Value::Int(y)), Some(Value::Int(z))) => {
-                    Some((*x & 15, *y, *z & 15))
+                    ((*x >> 4, *z >> 4) == (cx, cz)).then_some((*x & 15, *y, *z & 15))
                 }
                 _ => None,
             },
             _ => None,
         };
         let mut protected = std::collections::HashSet::new();
-        if let Some(Value::List(tiles)) = saved.level_rest.get("TileEntities") {
-            protected.extend(tiles.iter().filter_map(position));
+        for key in ["TileEntities", "TileTicks"] {
+            if let Some(Value::List(entries)) = saved.level_rest.get(key) {
+                protected.extend(entries.iter().filter_map(position));
+            }
+        }
+        // Vanilla tick lists overlap neighbouring chunks. Protect only updates
+        // that actually belong to this column, not their wrapped coordinates.
+        for tick in &saved.tile_ticks {
+            if (tick.x >> 4, tick.z >> 4) == (cx, cz) {
+                protected.insert((tick.x & 15, tick.y, tick.z & 15));
+            }
         }
         for x in 0..16 {
             for z in 0..16 {
@@ -738,7 +747,6 @@ mod tests {
         record: &oracle::Record<'_>,
     ) -> usize {
         let chunk = isolated_chunk(seed, record.cx, record.cz, structures);
-        record.assert_heights(&chunk);
         if let Ok(expected) = std::fs::read_to_string(format!("{path}.witches")) {
             assert_eq!(
                 witches(&chunk, record.cx, record.cz)
@@ -781,6 +789,7 @@ mod tests {
                 differences += 1;
             }
         }
+        record.assert_heights(&chunk);
         differences
             + (0..256)
                 .filter(|&index| {
@@ -954,12 +963,55 @@ mod tests {
     }
 
     #[test]
+    fn pending_tick_protects_raw_stone_from_an_actual_ore_vein() {
+        use crate::world::ticks::TileTick;
+        let mut worker = PopulationWorker::new(12345);
+        let mut raw = Columns::with_options(12345, false, true).raw_chunk(0, 0);
+        let decorated = worker.generate(0, 0, false);
+        let (x, y, z) = (0..16)
+            .flat_map(|x| (0..16).flat_map(move |z| (1..64).map(move |y| (x, y, z))))
+            .find(|&(x, y, z)| {
+                raw.block_id(x, y, z) == 1 && matches!(decorated.block_id(x, y, z), 14..=16)
+            })
+            .expect("seed has an ore replacing stone");
+        raw.set_tile_ticks(vec![TileTick {
+            block: 1,
+            x,
+            y,
+            z,
+            t: 99,
+            p: 2,
+        }]);
+        let mut finished = worker.finish(0, 0, false, raw);
+        assert_eq!(finished.block_id(x, y, z), 1);
+        assert_eq!(finished.take_tile_ticks()[0].t, 99);
+    }
+
+    #[test]
     fn finish_preserves_saved_data_and_actually_decorates_raw_stone() {
         use fastnbt::Value;
         let mut worker = PopulationWorker::new(12345);
         let mut stored = Columns::with_options(12345, false, true).raw_chunk(0, 0);
         assert!(!stored.terrain_populated && !stored.light_populated);
         stored.set_block(8, 12, 8, 3000, 7).unwrap();
+        let pending = Value::Compound(crate::world::Compound::from([
+            ("i".into(), Value::Int(1)),
+            ("x".into(), Value::Int(8)),
+            ("y".into(), Value::Int(12)),
+            ("z".into(), Value::Int(8)),
+            ("t".into(), Value::Int(17)),
+            ("ForgeData".into(), Value::Long(42)),
+        ]));
+        stored
+            .level_rest
+            .insert("TileTicks".into(), Value::List(vec![pending.clone()]));
+        let entity = Value::Compound(crate::world::Compound::from([
+            ("id".into(), Value::String("ModEntity".into())),
+            ("Inventory".into(), Value::List(vec![pending.clone()])),
+        ]));
+        stored
+            .level_rest
+            .insert("Entities".into(), Value::List(vec![entity.clone()]));
         let tile = Value::Compound(crate::world::Compound::from([
             ("x".into(), Value::Int(8)),
             ("y".into(), Value::Int(12)),
@@ -979,6 +1031,11 @@ mod tests {
         let block = done.block(8, 12, 8).unwrap();
         assert_eq!((block.id, block.meta), (3000, 7));
         assert_eq!(done.level_rest["CustomTag"], Value::Long(123));
+        assert_eq!(done.level_rest["TileTicks"], Value::List(vec![pending]));
+        assert!(done.tile_ticks.is_empty());
+        assert!(
+            matches!(&done.level_rest["Entities"], Value::List(list) if list.contains(&entity))
+        );
         assert!(
             matches!(&done.level_rest["TileEntities"], Value::List(list) if list.contains(&tile))
         );
@@ -1025,6 +1082,18 @@ mod tests {
         ] {
             let block = chunk.block(x, y, z).unwrap();
             assert_eq!((block.id, block.meta), (id, meta), "at {x},{y},{z}");
+        }
+    }
+
+    #[test]
+    fn overlapping_swamp_crowns_preserve_java_heights_and_decay_bits() {
+        // Oracle1710 isolated 98765 26 38 1 1 0: the small-oak replacement
+        // rule used to leave the last column at 63 and flip decay bits.
+        let chunk = isolated_chunk(98765, 26, 38, false);
+        assert_eq!(chunk.height_value(13, 9), 67);
+        for (x, y, z, meta) in [(7, 65, 4, 0), (8, 67, 2, 8), (9, 66, 1, 0)] {
+            let block = chunk.block(x, y, z).unwrap();
+            assert_eq!((block.id, block.meta), (18, meta), "at {x},{y},{z}");
         }
     }
 

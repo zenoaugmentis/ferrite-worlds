@@ -25,10 +25,12 @@ const DAY_TIME: i64 = 5000;
 const STONE: i32 = 1;
 /// Updates in chunk (0, 0): (block, x, y, z, t, p). The first lies at x 15,
 /// in the window of chunk (1, 0); the air one is due at once and goes.
-const QUEUED: [(i32, i32, i32, i32, i32, i32); 3] = [
+const QUEUED: [(i32, i32, i32, i32, i32, i32); 4] = [
     (STONE, 15, 10, 3, 100_000, 0),
     (STONE, 5, 10, 5, 100_000, -1),
     (0, 6, 10, 6, 50, 0),
+    // An unsupported Forge block must not be scheduled as air on either run.
+    (3000, 8, 10, 8, 50, 3),
 ];
 
 fn tile_ticks() -> Value {
@@ -261,13 +263,20 @@ fn clock_and_scheduled_updates_survive_restarts() {
     // Queue order (time, then priority), t relative to the save, the air
     // update gone; the one at x 15 also in the file of chunk (1, 0).
     let home = saved_ticks(&dir, 0, 0).expect("TileTicks in chunk (0, 0)");
-    assert_eq!(home.len(), 2, "{home:?}");
+    assert_eq!(home.len(), 3, "{home:?}");
     let t = home[0][4];
     assert!(
         t < 100_000 && t > 100_000 - (time1 - TIME) as i32 - 1,
         "t {t}"
     );
-    assert_eq!(home, [[STONE, 5, 10, 5, t, -1], [STONE, 15, 10, 3, t, 0]]);
+    assert_eq!(
+        home,
+        [
+            [STONE, 5, 10, 5, t, -1],
+            [STONE, 15, 10, 3, t, 0],
+            [3000, 8, 10, 8, 50, 3]
+        ]
+    );
     assert_eq!(
         saved_ticks(&dir, 1, 0),
         Some(vec![[STONE, 15, 10, 3, t, 0]])
@@ -288,7 +297,11 @@ fn clock_and_scheduled_updates_survive_restarts() {
     assert!(later < t, "t {later} after {t}");
     assert_eq!(
         home,
-        [[STONE, 5, 10, 5, later, -1], [STONE, 15, 10, 3, later, 0]]
+        [
+            [STONE, 5, 10, 5, later, -1],
+            [STONE, 15, 10, 3, later, 0],
+            [3000, 8, 10, 8, 50, 3]
+        ]
     );
     let _ = fs::remove_dir_all(dir);
 }
