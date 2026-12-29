@@ -1,8 +1,10 @@
 mod animation;
 mod app;
 mod atlas;
+mod gpu_trace;
 mod output;
 mod pack;
+mod renderer;
 mod texture;
 
 use std::env;
@@ -12,19 +14,27 @@ use std::path::PathBuf;
 use pack::Pack;
 use texture::Texture;
 
-const USAGE: &str = "Usage: ferrite-client [--window]
+const USAGE: &str = "Usage: ferrite-client [--window] [--backend auto|vulkan|dx12]
        ferrite-client <asset-path | --atlas <game-dir> <asset1,asset2,...> | --tint-probe <colormap> <asset-path> | --tint-preview <game-dir> <colormap> <asset-path>> [--base <client.jar>] [pack.zip|pack-dir ...]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
     let Some(first) = args.next() else {
-        return app::run();
+        return app::run(renderer::backends("auto")?);
     };
-    if first == "--window" {
-        if args.next().is_some() {
-            return Err("--window takes no arguments".into());
+    if first == "--window" || first == "--backend" {
+        if first == "--window" {
+            match args.next() {
+                None => return app::run(renderer::backends("auto")?),
+                Some(flag) if flag == "--backend" => {}
+                _ => return Err("--window only accepts --backend auto|vulkan|dx12".into()),
+            }
         }
-        return app::run();
+        let mode = args.next().ok_or("Missing backend: auto|vulkan|dx12")?;
+        if args.next().is_some() {
+            return Err("Unexpected arguments after --backend".into());
+        }
+        return app::run(renderer::backends(mode.to_str().ok_or("Invalid backend")?)?);
     }
     if first == "--help" || first == "-h" {
         println!("{USAGE}");

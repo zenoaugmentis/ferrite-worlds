@@ -15,7 +15,13 @@ fn help_lists_window_and_resource_modes_without_a_display() {
     let output = client(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8(output.stdout).unwrap();
-    for mode in ["--window", "--atlas", "--tint-probe", "--tint-preview"] {
+    for mode in [
+        "--window",
+        "--backend",
+        "--atlas",
+        "--tint-probe",
+        "--tint-preview",
+    ] {
         assert!(help.contains(mode), "missing {mode}");
     }
 }
@@ -24,7 +30,7 @@ fn help_lists_window_and_resource_modes_without_a_display() {
 fn window_rejects_resource_arguments_before_startup() {
     let output = client(&["--window", "--base", "client.jar"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--window takes no arguments"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--window only accepts --backend"));
 }
 
 #[cfg(target_os = "linux")]
@@ -36,5 +42,21 @@ fn both_window_entry_points_report_a_missing_display() {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("Cannot start the window event loop")
         );
+    }
+}
+
+#[test]
+fn rejects_invalid_backend_before_creating_a_window() {
+    for (args, reason) in [
+        (&["--backend"][..], "Missing backend"),
+        (
+            &["--window", "--backend", "bogus"][..],
+            "Expected --backend",
+        ),
+        (&["--backend", "auto", "extra"][..], "Unexpected arguments"),
+    ] {
+        let output = client(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
     }
 }
