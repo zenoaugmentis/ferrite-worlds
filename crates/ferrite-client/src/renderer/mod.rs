@@ -1,3 +1,8 @@
+mod geometry;
+mod scene;
+
+use geometry::Geometry;
+pub use scene::Scene;
 use std::sync::Arc;
 
 use crate::gpu_trace::record;
@@ -70,6 +75,8 @@ pub struct Renderer {
     present_mode: wgpu::PresentMode,
     first_frame: bool,
     surface_lost: bool,
+    scene: Scene,
+    geometry: Option<Geometry>,
 }
 
 impl Renderer {
@@ -171,11 +178,19 @@ impl Renderer {
                 present_mode,
                 first_frame: true,
                 surface_lost: false,
+                scene: Scene::default(),
+                geometry: None,
             });
         }
         Err(format!(
             "No usable graphics adapter for {backends:?}. Check your graphics driver or try --backend auto"
         ))
+    }
+
+    pub fn select_scene(&mut self, scene: Scene) {
+        self.scene = scene;
+        println!("Scene: {scene:?}");
+        self.window.request_redraw();
     }
 
     fn invalidate(&mut self) {
@@ -210,6 +225,10 @@ impl Renderer {
             record(format_args!("configure begin {:?}", config.present_mode));
             self.surface.configure(&self.device, &config);
             record(format_args!("configure end"));
+            match &mut self.geometry {
+                Some(g) if g.format == config.format => g.resize(&self.device, size),
+                _ => self.geometry = Some(Geometry::new(&self.device, config.format, size)),
+            }
             self.configured = Some(size);
             if self.first_frame {
                 println!(
@@ -255,11 +274,23 @@ impl Renderer {
         };
 
         record(format_args!("acquire end"));
+        let geometry = self
+            .geometry
+            .as_ref()
+            .ok_or("Missing geometry for configured surface")?;
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Sky"),
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Sky and geometry"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &geometry.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -271,6 +302,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
+            geometry.draw(&mut pass, &self.queue, self.scene);
         }
         record(format_args!("submit begin"));
         self.queue.submit([encoder.finish()]);
@@ -282,6 +314,10 @@ impl Renderer {
         self.surface_lost = false;
         if self.first_frame {
             println!("First frame presented");
+            println!(
+                "Scene: {:?} | 0 sky, 1 triangle, 2 square, 3 cube, 4 overlap",
+                self.scene
+            );
             self.first_frame = false;
         }
         Ok(Frame::Presented)

@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::gpu_trace::record;
-use crate::renderer::{Frame, Renderer};
+use crate::renderer::{Frame, Renderer, Scene};
 
 const RESIZE_QUIET: Duration = Duration::from_millis(90);
 const TITLE: &str = "Ferrite Worlds";
@@ -130,6 +131,22 @@ impl ApplicationHandler<String> for App {
                 record(format_args!("close"));
                 event_loop.exit();
             }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && !event.repeat =>
+            {
+                let PhysicalKey::Code(key) = event.physical_key else {
+                    return;
+                };
+                let scene = match key {
+                    KeyCode::Digit0 | KeyCode::Numpad0 => Scene::Sky,
+                    KeyCode::Digit1 | KeyCode::Numpad1 => Scene::Triangle,
+                    KeyCode::Digit2 | KeyCode::Numpad2 => Scene::Square,
+                    KeyCode::Digit3 | KeyCode::Numpad3 => Scene::Cube,
+                    KeyCode::Digit4 | KeyCode::Numpad4 => Scene::Overlap,
+                    _ => return,
+                };
+                renderer.select_scene(scene);
+            }
             WindowEvent::Focused(focused) => {
                 record(format_args!("focus={focused}"));
                 if focused && self.redraw.due(Instant::now()) {
@@ -166,7 +183,7 @@ impl ApplicationHandler<String> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // A static sky only needs a new frame on window events or after a transient failure.
+        // A static scene only needs a new frame on window events or after a transient failure.
         if let Some(deadline) = self.redraw.deadline {
             if Instant::now() < deadline {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
